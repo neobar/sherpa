@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2007, 2016, 2018 - 2024
+#  Copyright (C) 2007, 2016, 2018-2025
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -20,20 +20,23 @@
 
 """Optimizing functions.
 
-These functions take a callback, the current set of parameters, the
-minimum and maximum parameter ranges, along with optional arguments,
-and return a tuple containing
+As input, these functions take
 
-    status, parameters, statistic, message, dict
+  - a callback function, which should return the current statistic value
+    and an array of the statistic value per bin.
+  - the current set of parameters (a numpy array)
+  - the minimum for each parameter (numpy array)
+  - the maximum for each parameter (numpy array)
+  - any optional arguments
 
-where ``status`` is a boolean indicating whether the optimisation
-succeeded or not, parameters is the list of parameter values at the
-best-fit location, the statistic value at this location, a string
-message - when ``status`` is `False` this will give information on the
-failure - and a dictionary which depends on the optimiser.
+The return value is a tuple containing
 
-The callback should return the current statistic value and an array
-of the statistic value per bin.
+ - a boolean indicating whether the optimization succeeded or not
+ - the list of parameter values at the best-fit location
+ - a string message, which might be empty. If the first element is `False`
+   most optimizers indicate a reason for the failure in this string.
+ - a dictionary which depends on the optimizer and may be empty, or `None`.
+
 
 Notes
 -----
@@ -66,36 +69,53 @@ model value of 1 and bounded to the range 0 to 10000:
 >>> print(f"Best-fit value: {res[1][0]}")
 Best-fit value: 4.0
 
+How are parameter bounds implemented?
+-------------------------------------
+The optimizers `neldermead` and `minim` use a simple Infinite Potential
+approach, where the value of the statistic is set to a very large
+number defined by the module level variable `FUNC_MAX`
+if any of the parameter values is outside the limits.
+
+This approach is easy to implement and fast to evaluate, but it does
+introduce a discontinuity at the limits which can in some cases cause
+problems when the best-fit value is close to the limits.
 """
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import logging
+from typing import SupportsFloat
 
 import numpy as np
 
-from sherpa.optmethods.ncoresde import ncoresDifEvo
-from sherpa.optmethods.ncoresnm import ncoresNelderMead
-
-from sherpa.utils import FuncCounter
-from sherpa.utils.parallel import parallel_map
+from sherpa.stats import StatCallback, PerBinStatCallback
 from sherpa.utils._utils import sao_fcmp  # type: ignore
-from sherpa.utils import random
-from sherpa.utils.types import ArrayType
+from sherpa.utils import FuncCounter, random
+from sherpa.utils.parallel import parallel_map
+from sherpa.utils.types import ArrayType, OptReturn, StatFunc
 
 from . import _saoopt  # type: ignore
+from .ncoresde import ncoresDifEvo
+from .ncoresnm import ncoresNelderMead
+
 
 __all__ = ('difevo', 'difevo_lm', 'difevo_nm', 'grid_search', 'lmdif',
-           'minim', 'montecarlo', 'neldermead')
+           'minim', 'montecarlo', 'neldermead',
+           )
 
 
-#
-# Use FLT_EPSILON as default tolerance
-#
+warning = logging.getLogger(__name__).warning
+
+
 EPSILON = np.float64(np.finfo(np.float32).eps)
+'''Use FLT_EPSILON as default tolerance'''
 
-#
-# Maximum callback function value, used to indicate that the optimizer
-# has exceeded parameter boundaries.  All the optimizers expect double
+# All the optimizers expect double
 # precision arguments, so we use np.float64 instead of SherpaFloat.
-#
 FUNC_MAX = np.finfo(np.float64).max
+"""Value used to indicate that the optimizer has exceeded parameter limits.
+"""
 
 
 def _check_args(x0: ArrayType,
@@ -165,22 +185,123 @@ def _narrow_limits(factor: float,
     return myxmin, myxmax
 
 
-def _par_at_boundary(low, val, high, tol):
+def _par_at_boundary(low: np.ndarray,
+                     val: np.ndarray,
+                     high: np.ndarray,
+                     tol: SupportsFloat
+                     ) -> bool:
+    """Are any val elements equal to low or high?"""
+
     for par_min, par_val, par_max in zip(low, val, high):
         if sao_fcmp(par_val, par_min, tol) == 0:
             return True
         if sao_fcmp(par_val, par_max, tol) == 0:
             return True
+
     return False
 
 
-def _outside_limits(x, xmin, xmax):
-    return (np.any(x < xmin) or np.any(x > xmax))
+def _update_reported_nfev(result: OptReturn,
+                          nfev: int
+                          ) -> None:
+    """Add the extra function evaluations into the dictionary.
+
+    Although the OptReturn tuple is fixed, the dictionary in it
+    can be changed.
+    """
+
+    result[4]['nfev'] += nfev
 
 
-def difevo(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, verbose=0,
-           seed=2005815, population_size=None, xprob=0.9,
-           weighting_factor=0.8):
+# Left in in case anyone is using it.
+#
+class Callback(StatCallback):
+    """This class is deprecated.
+
+    .. deprecated:: 4.18.0
+       Use StatCallback instead.
+
+    .. versionadded:: 4.17.1
+
+    """
+
+    def __init__(self, func: StatFunc) -> None:
+        # Since:
+        #
+        # - warnings.deprecated needs Python 3.13
+        # - warnings.warn(..., category=DeprecationWarning) does not
+        #   create a message in normal use, so is easy to miss
+        #
+        # just go with an explicit log message. As this class is new
+        # it is not expected to have been used, so the exact method of
+        # getting a warning to the user is hoped not to be important.
+        #
+        warning("Callback is deprecated: use StatCallback instead")
+        super().__init__(func)
+
+
+class InfinitePotential:
+    """Ensure the parameter values stay within bounds.
+
+    The idea is that if sent a value outside the parameter limits we
+    return "infinity" (here defined to be the maximum value we'd
+    expect rather than inf, to avoid causing problems to the
+    optimizer).
+
+    See Also
+    --------
+    sherpa.optmethods.opt.InfinitePotential
+
+    Notes
+    -----
+
+    The bounds checking is that the parameter values used to estimate
+    the statistic are not NaN and lie within the range
+
+        minval <= pars <= maxval
+
+    Parameters
+    ----------
+    func : function
+        The function to be called to evaluate the statistic.
+    minval : array
+        The minimum value for each parameter.
+    maxval : array
+        The maximum value for each parameter.
+
+    """
+
+    __slots__ = ("func", "minval", "maxval")
+
+    def __init__(self,
+                 func: StatFunc,
+                 minval: np.ndarray,
+                 maxval: np.ndarray
+                 ) -> None:
+        self.func = func
+        self.minval = minval
+        self.maxval = maxval
+
+    def __call__(self, pars: np.ndarray) -> SupportsFloat:
+        if np.isnan(pars).any() or np.any(pars < self.minval) or \
+           np.any(pars > self.maxval):
+            return FUNC_MAX
+
+        return self.func(pars)[0]
+
+
+def difevo(fcn: StatFunc,
+           x0: ArrayType,
+           xmin: ArrayType,
+           xmax: ArrayType,
+           ftol: SupportsFloat = EPSILON,
+           maxfev: int | None = None,
+           verbose: int = 0,
+           seed: int = 2005815,
+           population_size: int | None = None,
+           xprob: float = 0.9,
+           weighting_factor: float = 0.8
+           ) -> OptReturn:
 
     x, xmin, xmax = _check_args(x0, xmin, xmax)
 
@@ -209,9 +330,18 @@ def difevo(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, verbose=0,
     return (status, x, fval, msg, {'info': ierr, 'nfev': nfev})
 
 
-def difevo_lm(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, verbose=0,
-              seed=2005815, population_size=None, xprob=0.9,
-              weighting_factor=0.8):
+def difevo_lm(fcn: StatFunc,
+              x0: ArrayType,
+              xmin: ArrayType,
+              xmax: ArrayType,
+              ftol: SupportsFloat = EPSILON,
+              maxfev: int | None = None,
+              verbose: int = 0,
+              seed: int = 2005815,
+              population_size: int | None = None,
+              xprob: float = 0.9,
+              weighting_factor: float = 0.8
+              ) -> OptReturn:
 
     x, xmin, xmax = _check_args(x0, xmin, xmax)
 
@@ -241,11 +371,20 @@ def difevo_lm(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, verbose=0,
     return (status, x, fval, msg, {'info': ierr, 'nfev': nfev})
 
 
-def difevo_nm(fcn, x0, xmin, xmax, ftol, maxfev, verbose, seed,
-              population_size, xprob, weighting_factor):
+def difevo_nm(fcn: StatFunc,
+              x0: ArrayType,
+              xmin: ArrayType,
+              xmax: ArrayType,
+              ftol: SupportsFloat,
+              maxfev: int | None,
+              verbose: int,
+              seed: int,
+              population_size: int | None,
+              xprob: float,
+              weighting_factor: float
+              ) -> OptReturn:
 
-    def stat_cb0(pars):
-        return fcn(pars)[0]
+    stat_cb0 = StatCallback(fcn)
 
     x, xmin, xmax = _check_args(x0, xmin, xmax)
 
@@ -269,14 +408,50 @@ def difevo_nm(fcn, x0, xmin, xmax, ftol, maxfev, verbose, seed,
     ierr = de[3]
 
     if verbose:
-        print('difevo_nm: f{x}={fval:e} in {nfev} nfev')
+        print(f'difevo_nm: f{x}={fval:e} in {nfev} nfev')
 
     status, msg = _get_saofit_msg(maxfev, ierr)
     return (status, x, fval, msg, {'info': ierr, 'nfev': nfev})
 
 
-def grid_search(fcn, x0, xmin, xmax, num=16, sequence=None, numcores=1,
-                maxfev=None, ftol=EPSILON, method=None, verbose=0):
+class AddParameters:
+    """Append the current parameters to the statistic."""
+
+    __slots__ = ("func", "verbose")
+
+    def __init__(self,
+                 func: StatFunc,
+                 verbose: bool
+                 ) -> None:
+        self.func = StatCallback(func)
+        self.verbose = verbose
+
+    def __call__(self, pars: np.ndarray) -> np.ndarray:
+
+        out = self.func(pars)
+        if self.verbose:
+            # TODO: this could use the logger and so avoid the need
+            # for the verbose parameter.
+            print(f'f{pars}={out:g}')
+
+        return np.append(out, pars)
+
+
+# Ideally method would send in the actual method, not the name,
+# but it's hard to specialize the arguments.
+#
+def grid_search(fcn: StatFunc,
+                x0: ArrayType,
+                xmin: ArrayType,
+                xmax: ArrayType,
+                num: int = 16,
+                sequence: Sequence[ArrayType] | None = None,
+                numcores: int | None = 1,
+                maxfev: int | None = None,
+                ftol: SupportsFloat = EPSILON,
+                method: str | None = None,
+                verbose: int = 0
+                ) -> OptReturn:
     """Grid Search optimization method.
 
     This method evaluates the fit statistic for each point in the
@@ -327,45 +502,19 @@ def grid_search(fcn, x0, xmin, xmax, num=16, sequence=None, numcores=1,
     x, xmin, xmax = _check_args(x0, xmin, xmax)
 
     npar = len(x)
-
-    def func(pars):
-        aaa = fcn(pars)[0]
-        if verbose:
-            print(f'f{pars}={aaa:g}')
-        return aaa
-
-    def make_sequence(ranges, N):
-        list_ranges = list(ranges)
-        for ii in range(npar):
-            list_ranges[ii] = tuple(list_ranges[ii]) + (complex(N),)
-            list_ranges[ii] = slice(*list_ranges[ii])
-
-        grid = np.mgrid[list_ranges]
-        mynfev = pow(N, npar)
-        grid = list(map(np.ravel, grid))
-        sequence = []
-        for index in range(mynfev):
-            tmp = []
-            for xx in range(npar):
-                tmp.append(grid[xx][index])
-            sequence.append(tmp)
-        return sequence
-
-    def eval_stat_func(xxx):
-        return np.append(func(xxx), xxx)
+    eval_stat_func = AddParameters(fcn, bool(verbose))
 
     if sequence is None:
-        ranges = []
-        for index in range(npar):
-            ranges.append([xmin[index], xmax[index]])
-        sequence = make_sequence(ranges, num)
-    else:
-        if not np.iterable(sequence):
-            raise TypeError("sequence option must be iterable")
+        ranges = np.linspace(xmin, xmax, num)
+        sequence = np.array(np.meshgrid(*ranges.T)).T.reshape(-1, npar)
 
+    elif np.iterable(sequence):
         for seq in sequence:
             if npar != len(seq):
                 raise TypeError(f"{seq} must be of length {npar}")
+
+    else:
+        raise TypeError("sequence option must be iterable")
 
     answer = eval_stat_func(x)
     sequence_results = parallel_map(eval_stat_func, sequence, numcores)
@@ -376,22 +525,26 @@ def grid_search(fcn, x0, xmin, xmax, num=16, sequence=None, numcores=1,
     x = answer[1:]
     nfev = len(sequence_results) + 1
 
-    # TODO: should we just use case-insensitive comparison?
-    if method in ['NelderMead', 'neldermead', 'Neldermead', 'nelderMead']:
-        # re.search( '^[Nn]elder[Mm]ead', method ):
-        nm_result = neldermead(fcn, x, xmin, xmax, ftol=ftol, maxfev=maxfev,
-                               verbose=verbose)
-        (status, x, fval, msg, imap) = nm_result
-        imap['nfev'] += nfev
-        return (status, x, fval, msg, imap)
+    method_name = "none" if method is None else method.lower()
+    match method_name:
+        case "none":
+            pass
 
-    if method in ['LevMar', 'levmar', 'Levmar', 'levMar']:
-        # re.search( '^[Ll]ev[Mm]ar', method ):
-        levmar_result = lmdif(fcn, x, xmin, xmax, ftol=ftol, xtol=ftol,
-                              gtol=ftol, maxfev=maxfev, verbose=verbose)
-        (status, x, fval, msg, imap) = levmar_result
-        imap['nfev'] += nfev
-        return (status, x, fval, msg, imap)
+        case "neldermead":
+            nm_result = neldermead(fcn, x, xmin, xmax, ftol=ftol,
+                                   maxfev=maxfev, verbose=verbose)
+            _update_reported_nfev(nm_result, nfev)
+            return nm_result
+
+        case "levmar":
+            levmar_result = lmdif(fcn, x, xmin, xmax, ftol=ftol,
+                                  xtol=ftol, gtol=ftol, maxfev=maxfev,
+                                  verbose=verbose)
+            _update_reported_nfev(levmar_result, nfev)
+            return levmar_result
+
+        case _:
+            warning(f"Skipping unknown method '{method}'")
 
     fval = answer[0]
     ierr = 0
@@ -402,8 +555,19 @@ def grid_search(fcn, x0, xmin, xmax, num=16, sequence=None, numcores=1,
 #
 # C-version of minim
 #
-def minim(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, step=None,
-          nloop=1, iquad=1, simp=None, verbose=-1, reflect=True):
+def minim(fcn: StatFunc,
+          x0: ArrayType,
+          xmin: ArrayType,
+          xmax: ArrayType,
+          ftol: SupportsFloat = EPSILON,
+          maxfev: int | None = None,
+          step: ArrayType | None = None,
+          nloop: int = 1,
+          iquad: int = 1,
+          simp: SupportsFloat | None = None,
+          verbose: int = -1,
+          reflect: bool = True
+          ) -> OptReturn:
 
     x, xmin, xmax = _check_args(x0, xmin, xmax)
 
@@ -411,15 +575,12 @@ def minim(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, step=None,
         step = np.full(x.shape, 0.4, dtype=np.float64)
 
     if simp is None:
-        simp = 1.0e-2 * ftol
+        simp = 1.0e-2 * float(ftol)
 
     if maxfev is None:
         maxfev = 512 * len(x)
 
-    def stat_cb0(x_new):
-        if np.isnan(x_new).any() or _outside_limits(x_new, xmin, xmax):
-            return FUNC_MAX
-        return fcn(x_new)[0]
+    stat_cb0 = InfinitePotential(fcn, xmin, xmax)
 
     init = 0
     x, fval, neval, ifault = _saoopt.minim(reflect, verbose, maxfev, init, \
@@ -442,9 +603,20 @@ def minim(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, step=None,
 #
 # Monte Carlo
 #
-def montecarlo(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, verbose=0,
-               seed=74815, population_size=None, xprob=0.9,
-               weighting_factor=0.8, numcores=1, rng=None):
+def montecarlo(fcn: StatFunc,
+               x0: ArrayType,
+               xmin: ArrayType,
+               xmax: ArrayType,
+               ftol: SupportsFloat = EPSILON,
+               maxfev: int | None = None,
+               verbose: int = 0,
+               seed: int = 74815,
+               population_size: int | None = None,
+               xprob: float = 0.9,
+               weighting_factor: float = 0.8,
+               numcores: int = 1,
+               rng: random.RandomType | None = None
+               ) -> OptReturn:
     """Monte Carlo optimization method.
 
     This is an implementation of the differential-evolution algorithm
@@ -515,12 +687,11 @@ def montecarlo(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, verbose=0,
            and Efficient Adaptive Scheme for Global Optimization over
            Continuous Spaces." J. Global Optimization 11, 341-359,
            1997.
-           http://www.icsi.berkeley.edu/~storn/code.html
+           https://cse.engineering.nyu.edu/~mleung/CS909/s04/Storn95-012.pdf
 
     """
 
-    def stat_cb0(pars):
-        return fcn(pars)[0]
+    stat_cb0 = StatCallback(fcn)
 
     x, xmin, xmax = _check_args(x0, xmin, xmax)
 
@@ -552,12 +723,6 @@ def montecarlo(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, verbose=0,
         xmax = xxx[2]
         maxfev_per_iter = 512 * x.size
 
-        def random_start(xmin, xmax):
-            xx = []
-            for ii in range(len(xmin)):
-                xx.append(random.uniform(rng, xmin[ii], xmax[ii]))
-            return np.asarray(xx)
-
         ############################# NelderMead #############################
         mymaxfev = min(maxfev_per_iter, maxfev)
         if all(x == 0.0):
@@ -570,11 +735,14 @@ def montecarlo(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, verbose=0,
                                 ftol=ftol, finalsimplex=9, step=mystep)
             x = np.asarray(result[1], np.float64)
             nfval = result[2]
-            nfev = result[4].get('nfev')
+            nfev = result[4]['nfev']
         else:
             ncores_nm = ncoresNelderMead()
-            nfev, nfval, x = \
-                ncores_nm(stat_cb0, x, xmin, xmax, ftol, mymaxfev, numcores)
+            result = ncores_nm(stat_cb0, x, xmin, xmax, ftol,
+                               mymaxfev, numcores)
+            nfev = result.nfev
+            nfval = result.statval
+            x = result.pars
 
         if verbose:
             print(f'f_nm{x}={nfval:.14e} in {nfev} nfev')
@@ -587,44 +755,46 @@ def montecarlo(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, verbose=0,
         if 1 == numcores:
             result = difevo_nm(myfcn, x, xmin, xmax, ftol, mymaxfev, verbose,
                                seed, pop, xprob, weight)
-            nfev += result[4].get('nfev')
+            nfev += result[4]['nfev']
             x = np.asarray(result[1], np.float64)
             nfval = result[2]
         else:
             ncores_de = ncoresDifEvo()
             mystep = None
-            tmp_nfev, tmp_fmin, tmp_par = \
-                ncores_de(stat_cb0, x, xmin, xmax, ftol, mymaxfev, mystep,
-                          numcores, pop, seed, weight, xprob, verbose)
-            nfev += tmp_nfev
-            if tmp_fmin < nfval:
-                nfval = tmp_fmin
-                x = tmp_par
+            result = ncores_de(stat_cb0, x, xmin, xmax, ftol,
+                               mymaxfev, mystep, numcores, pop, seed,
+                               weight, xprob, verbose)
+            nfev += result.nfev
+            if result.statval < nfval:
+                nfval = result.statval
+                x = result.pars
 
         if verbose:
             print(f'f_de_nm{x}={nfval:.14e} in {nfev} nfev')
 
         ############################## nmDifEvo #############################
 
+        # TODO: what happens here when numcores > 1?
+        #
         ofval = FUNC_MAX
         while nfev < maxfev:
 
             xmin, xmax = _narrow_limits(factor, x, xmin, xmax)
 
             ############################ nmDifEvo #############################
-            y = random_start(xmin, xmax)
+            y = random.uniform(rng, xmin, xmax)
             mymaxfev = min(maxfev_per_iter, maxfev - nfev)
 
             if numcores == 1:
                 # TODO: should this update the seed somehow?
                 result = difevo_nm(myfcn, y, xmin, xmax, ftol, mymaxfev,
                                    verbose, seed, pop, xprob, weight)
-                nfev += result[4].get('nfev')
+                nfev += result[4]['nfev']
                 if result[2] < nfval:
                     nfval = result[2]
                     x = np.asarray(result[1], np.float64)
                 if verbose:
-                    print(f'f_de_nm{x}={result[2]:.14e} in {result[4].get("nfev")} nfev')
+                    print(f'f_de_nm{x}={result[2]:.14e} in {result[4]["nfev"]} nfev')
 
             ############################ nmDifEvo #############################
 
@@ -636,9 +806,9 @@ def montecarlo(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, verbose=0,
 
         return x, nfval, nfev
 
-    x, fval, nfev = myopt(fcn, [x, xmin, xmax], np.sqrt(ftol), maxfev,
-                          seed, population_size, xprob, weighting_factor,
-                          factor=2.0)
+    x, fval, nfev = myopt(fcn, [x, xmin, xmax], np.sqrt(float(ftol)),
+                          maxfev, seed, population_size, xprob,
+                          weighting_factor, factor=2.0)
 
     if nfev < maxfev:
         if all(x == 0.0):
@@ -653,17 +823,16 @@ def montecarlo(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, verbose=0,
 
             x = np.asarray(result[1], np.float64)
             fval = result[2]
-            nfev += result[4].get('nfev')
+            nfev += result[4]['nfev']
         else:
             ncores_nm = ncoresNelderMead()
-            tmp_nfev, tmp_fmin, tmp_par = \
-                ncores_nm(stat_cb0, x, xmin, xmax, ftol, maxfev - nfev,
-                          numcores)
-            nfev += tmp_nfev
+            result = ncores_nm(stat_cb0, x, xmin, xmax, ftol, maxfev - nfev,
+                               numcores)
+            nfev += result.nfev
             # There is a bug here somewhere using broyden_tridiagonal
-            if tmp_fmin < fval:
-                fval = tmp_fmin
-                x = tmp_par
+            if result.statval < fval:
+                fval = result.statval
+                x = result.pars
 
     ierr = 0
     if nfev >= maxfev:
@@ -675,9 +844,48 @@ def montecarlo(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None, verbose=0,
 #
 # Nelder Mead
 #
-def neldermead(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None,
-               initsimplex=0, finalsimplex=9, step=None, iquad=1,
-               verbose=0, reflect=True):
+def simplex(verbose, maxfev, init, final, tol, step, xmin, xmax, x,
+            myfcn, ofval=FUNC_MAX):
+    """Simplex implementation for neldermead.
+
+    .. versionadded:: 4.18.0
+       In earlier versions this was an internal routine to neldermead.
+
+    """
+
+    if len(final) >= 3:
+        # get rid of the last entry in the list
+        tmpfinal = final[0:-1]
+    else:
+        tmpfinal = final[:]
+
+    xx, ff, nf, er = _saoopt.neldermead(verbose, maxfev, init,
+                                        tmpfinal, tol, step, xmin,
+                                        xmax, x, myfcn)
+
+    if len(final) >= 3 and ff < 0.995 * ofval and nf < maxfev:
+        myfinal = [final[-1]]
+        x, fval, nfev, err = simplex(verbose, maxfev - nf, init,
+                                     myfinal, tol, step, xmin, xmax,
+                                     x, myfcn, ofval=ff)
+        return x, fval, nfev + nf, err
+
+    return xx, ff, nf, er
+
+
+def neldermead(fcn: StatFunc,
+               x0: ArrayType,
+               xmin: ArrayType,
+               xmax: ArrayType,
+               ftol: SupportsFloat = EPSILON,
+               maxfev: int | None = None,
+               initsimplex: int = 0,
+               finalsimplex: int = 9,
+               step: ArrayType | None = None,
+               iquad: int = 1,
+               verbose: int = 0,
+               reflect: bool = True
+               ) -> OptReturn:
     r"""Nelder-Mead Simplex optimization method.
 
     The Nelder-Mead Simplex algorithm, devised by J.A. Nelder and
@@ -871,30 +1079,25 @@ def neldermead(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None,
            Algorithm in Low Dimensions", Jeffrey C. Lagarias, James
            A. Reeds, Margaret H. Wright, Paul E. Wright , SIAM Journal
            on Optimization, Vol. 9, No. 1 (1998), pages 112-147.
-           http://citeseer.ist.psu.edu/3996.html
+           https://jasoncantarella.com/downloads/SJE000112.pdf
 
     .. [3] "Direct Search Methods: Once Scorned, Now Respectable"
            Wright, M. H. (1996) in Numerical Analysis 1995
            (Proceedings of the 1995 Dundee Biennial Conference in
            Numerical Analysis, D.F. Griffiths and G.A. Watson, eds.),
            191-208, Addison Wesley Longman, Harlow, United Kingdom.
-           http://citeseer.ist.psu.edu/155516.html
+           https://bemlar.ism.ac.jp/zhuang/Refs/Refs/wright1995numana.pdf
 
     """
 
     x, xmin, xmax = _check_args(x0, xmin, xmax)
 
-    if step is None or (np.iterable(step) and len(step) != len(x)):
+    if step is None:
         step = np.full(x.shape, 1.2, dtype=np.float64)
-    elif np.isscalar(step):
-        step = np.full(x.shape, step, dtype=np.float64)
 
     # A safeguard just in case the initial simplex is outside the bounds
     #
-    def stat_cb0(x_new):
-        if np.isnan(x_new).any() or _outside_limits(x_new, xmin, xmax):
-            return FUNC_MAX
-        return fcn(x_new)[0]
+    stat_cb0 = InfinitePotential(fcn, xmin, xmax)
 
     if np.isscalar(finalsimplex) and not np.iterable(finalsimplex):
         farg = int(finalsimplex)
@@ -940,35 +1143,16 @@ def neldermead(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None,
     if maxfev is None:
         maxfev = 1024 * len(x)
 
-    def simplex(verbose, maxfev, init, final, tol, step, xmin, xmax, x,
-                myfcn, ofval=FUNC_MAX):
-
-        tmpfinal = final[:]
-        if len(final) >= 3:
-            # get rid of the last entry in the list
-            tmpfinal = final[0:-1]
-
-        xx, ff, nf, er = _saoopt.neldermead(verbose, maxfev, init, tmpfinal,
-                                            tol, step, xmin, xmax, x, myfcn)
-
-        if len(final) >= 3 and ff < 0.995 * ofval and nf < maxfev:
-            myfinal = [final[-1]]
-            x, fval, nfev, err = simplex(verbose, maxfev-nf, init, myfinal, tol,
-                                         step, xmin, xmax, x, myfcn,
-                                         ofval=ff)
-            return x, fval, nfev + nf, err
-
-        return xx, ff, nf, er
-
     x, fval, nfev, ier = simplex(verbose, maxfev, initsimplex, fsimplex,
                                  ftol, step, xmin, xmax, x, stat_cb0)
 
     covarerr = None
     if len(fsimplex) >= 3 and 0 != iquad:
-        nelmea = minim(fcn, x, xmin, xmax, ftol=10.0*ftol,
-                       maxfev=maxfev - nfev - 12, iquad=1, reflect=reflect)
+        nelmea = minim(fcn, x, xmin, xmax, ftol=10.0 * float(ftol),
+                       maxfev=maxfev - nfev - 12, iquad=1,
+                       reflect=reflect)
         nelmea_x = np.asarray(nelmea[1], np.float64)
-        nelmea_nfev = nelmea[4].get('nfev')
+        nelmea_nfev = nelmea[4]['nfev']
         covarerr = nelmea[4].get('covarerr')
         nfev += nelmea_nfev
         minim_fval = nelmea[2]
@@ -999,8 +1183,131 @@ def neldermead(fcn, x0, xmin, xmax, ftol=EPSILON, maxfev=None,
     return (status, x, fval, msg, imap)
 
 
-def lmdif(fcn, x0, xmin, xmax, ftol=EPSILON, xtol=EPSILON, gtol=EPSILON,
-          maxfev=None, epsfcn=EPSILON, factor=100.0, numcores=1, verbose=0):
+class FdJac:
+    """Jacobian calculation.
+
+    .. versionadded:: 4.18.0
+
+    """
+
+    __slots__ = ("func", "fvec", "eps", "h", "pars")
+
+    def __init__(self,
+                 func: PerBinStatCallback,
+                 *,
+                 fvec: np.ndarray,
+                 pars: np.ndarray,
+                 epsfcn: SupportsFloat,
+                 xmax: np.ndarray
+                 ) -> None:
+        self.func = func
+        self.fvec = fvec
+        epsmch = np.finfo(float).eps
+        self.eps = np.sqrt(max(epsmch, epsfcn))
+        self.h = self.calc_h(pars, xmax)
+        self.pars = np.copy(pars)
+
+    def __call__(self,
+                 arg: tuple[float, np.ndarray]
+                 ) -> np.ndarray:
+        (h, params) = arg
+        wa = self.func(params)
+        return (wa - self.fvec) / h
+
+    def calc_h(self,
+               pars: np.ndarray,
+               xmax: np.ndarray
+               ) -> np.ndarray:
+
+        h = self.eps * pars
+        for ii in range(len(pars)):
+            if h[ii] == 0.0:
+                h[ii] = self.eps
+            if pars[ii] + h[ii] > xmax[ii]:
+                h[ii] = - h[ii]
+
+        return h
+
+    def calc_params(self) -> list[tuple[float, np.ndarray]]:
+        params = []
+        for ii in range(len(self.h)):
+            h = self.h[ii]
+            tmp_pars = np.copy(self.pars)
+            tmp_pars[ii] += h
+            params.append((h, tmp_pars))
+
+        return params
+
+
+class ParallelizeFdJac:
+    """Parallelize the FdJac calls.
+
+    .. versionadded:: 4.18.0
+
+    """
+
+    __slots__ = ("func", "epsfcn", "xmax", "numcores")
+
+    def __init__(self,
+                 func: PerBinStatCallback,
+                 *,
+                 epsfcn: SupportsFloat,
+                 xmax,
+                 numcores: int
+                 ) -> None:
+        self.func = func
+        self.epsfcn = epsfcn
+        self.xmax = xmax
+        self.numcores = numcores
+
+    def __call__(self,
+                 pars: np.ndarray,
+                 fvec: np.ndarray
+                 ) -> np.ndarray:
+        fd_jac = FdJac(self.func, fvec=fvec, pars=pars,
+                       epsfcn=self.epsfcn, xmax=self.xmax)
+        params = fd_jac.calc_params()
+        fjac = parallel_map(fd_jac, params, self.numcores)
+        return np.concatenate(fjac)
+
+
+class PerBinStatCallback:
+    """Return the per-bin statistic values for a set of parameters.
+
+    .. versionadded:: 4.18.0
+
+    See Also
+    --------
+    sherpa.stats.StatCallback
+
+    """
+
+    __slots__ = ("func", )
+
+    def __init__(self,
+                 func: StatFunc
+                 ) -> None:
+        self.func = func
+
+    def __call__(self,
+                 pars: np.ndarray
+                 ) -> np.ndarray:
+        return self.func(pars)[1]
+
+
+def lmdif(fcn: StatFunc,
+          x0: ArrayType,
+          xmin: ArrayType,
+          xmax: ArrayType,
+          ftol: SupportsFloat = EPSILON,
+          xtol: SupportsFloat = EPSILON,
+          gtol: SupportsFloat = EPSILON,
+          maxfev: int | None = None,
+          epsfcn: SupportsFloat = EPSILON,
+          factor: float = 100.0,
+          numcores: int = 1,
+          verbose: int = 0
+          ) -> OptReturn:
     """Levenberg-Marquardt optimization method.
 
     The Levenberg-Marquardt method is an interface to the MINPACK
@@ -1070,55 +1377,19 @@ def lmdif(fcn, x0, xmin, xmax, ftol=EPSILON, xtol=EPSILON, gtol=EPSILON,
 
     """
 
-    class fdJac:
-
-        def __init__(self, func, fvec, pars):
-            self.func = func
-            self.fvec = fvec
-            epsmch = np.finfo(float).eps
-            self.eps = np.sqrt(max(epsmch, epsfcn))
-            self.h = self.calc_h(pars)
-            self.pars = np.copy(pars)
-
-        def __call__(self, param):
-            wa = self.func(param[1:])
-            return (wa - self.fvec) / self.h[int(param[0])]
-
-        def calc_h(self, pars):
-            nn = len(pars)
-            h = np.empty((nn,))
-            for ii in range(nn):
-                h[ii] = self.eps * pars[ii]
-                if h[ii] == 0.0:
-                    h[ii] = self.eps
-                if pars[ii] + h[ii] > xmax[ii]:
-                    h[ii] = - h[ii]
-            return h
-
-        def calc_params(self):
-            params = []
-            for ii in range(len(self.h)):
-                tmp_pars = np.copy(self.pars)
-                tmp_pars[ii] += self.h[ii]
-                tmp_pars = np.append(ii, tmp_pars)
-                params.append(tmp_pars)
-            return tuple(params)
-
     x, xmin, xmax = _check_args(x0, xmin, xmax)
+
+    # Note that the counter does not count the parallelization in
+    # ParallelizeFdJac (i.e. the parallel_map call within that
+    # routine).
+    #
+    stat_cb1 = PerBinStatCallback(fcn)
+    fcn_parallel = ParallelizeFdJac(stat_cb1, epsfcn=epsfcn,
+                                    xmax=xmax, numcores=numcores)
+    fcn_parallel_counter = FuncCounter(fcn_parallel)
 
     if maxfev is None:
         maxfev = 256 * len(x)
-
-    def stat_cb1(pars):
-        return fcn(pars)[1]
-
-    def fcn_parallel(pars, fvec):
-        fd_jac = fdJac(stat_cb1, fvec, pars)
-        params = fd_jac.calc_params()
-        fjac = parallel_map(fd_jac, params, numcores)
-        return np.concatenate(fjac)
-
-    fcn_parallel_counter = FuncCounter(fcn_parallel)
 
     # TO DO: reduce 1 model eval by passing the resulting 'fvec' to cpp_lmdif
     m = np.asanyarray(stat_cb1(x)).size
@@ -1131,6 +1402,7 @@ def lmdif(fcn, x0, xmin, xmax, ftol=EPSILON, xtol=EPSILON, gtol=EPSILON,
                           xtol, gtol, maxfev, epsfcn, factor, verbose, xmin,
                           xmax, fjac)
 
+    covar = None
     if info > 0:
         fjac = np.reshape(np.ravel(fjac, order='F'), (m, n), order='F')
 
@@ -1140,24 +1412,28 @@ def lmdif(fcn, x0, xmin, xmax, ftol=EPSILON, xtol=EPSILON, gtol=EPSILON,
             covar = fjac
 
         if _par_at_boundary(xmin, x, xmax, xtol):
-            nm_result = neldermead(fcn, x, xmin, xmax, ftol=np.sqrt(ftol),
-                                   maxfev=maxfev-nfev, finalsimplex=2, iquad=0,
-                                   verbose=0)
+            nm_result = neldermead(fcn, x, xmin, xmax,
+                                   ftol=np.sqrt(float(ftol)),
+                                   maxfev=maxfev-nfev, finalsimplex=2,
+                                   iquad=0, verbose=0)
             nfev += nm_result[4]['nfev']
             x = nm_result[1]
             fval = nm_result[2]
 
+    # Convert the info code
     if 0 == info:
-        info = 1
+        info2 = 1
     elif info >= 1 or info <= 4:
-        info = 0
+        info2 = 0
     else:
-        info = 3
-    status, msg = _get_saofit_msg(maxfev, info)
+        info2 = 3
 
-    imap = {'info': info, 'nfev': nfev,
+    status, msg = _get_saofit_msg(maxfev, info2)
+
+    imap = {'info': info2, 'nfev': nfev,
             'num_parallel_map': fcn_parallel_counter.nfev}
-    if info == 0:
+    if info2 == 0:
+        assert covar is not None, "Internal error: covar is not set"
         imap['covar'] = covar
 
     return (status, x, fval, msg, imap)

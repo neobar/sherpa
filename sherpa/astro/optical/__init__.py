@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2011, 2016, 2017, 2018, 2019, 2020, 2021, 2023
+#  Copyright (C) 2011, 2016-2021, 2023, 2025
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -26,14 +26,12 @@ and are intended for un-binned one-dimensional data sets defined
 on a wavelength grid, with units of Angstroms. When used with
 a binned data set the lower-edge of each bin is used to evaluate
 the model. This module does not contain all the spectral
-components from SpecView ([2]_).
+components from SpecView.
 
 References
 ----------
 
-.. [1] http://www.stsci.edu/institute/software_hardware/specview/
-
-.. [2] http://specview.stsci.edu/javahelp/Components.html
+.. [1] https://ui.adsabs.harvard.edu/abs/2012ascl.soft10016S/abstract
 
 """
 
@@ -43,6 +41,7 @@ from sherpa.models.model import ArithmeticModel, RegriddableModel1D
 from sherpa.utils import sao_fcmp
 from sherpa.utils.err import ModelErr
 from sherpa.utils.numeric_types import SherpaFloat
+from sherpa.models.model import modelCacher1d
 
 _tol = numpy.finfo(numpy.float32).eps
 
@@ -171,7 +170,7 @@ class AbsorptionEdge(RegriddableModel1D):
 
     # We can turn on model caching with this commented-out feature,
     # if we find we need it.
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
         y = numpy.ones_like(x)
@@ -224,7 +223,7 @@ class AccretionDisk(RegriddableModel1D):
         ArithmeticModel.__init__(self, name,
                                  (self.ref, self.beta, self.ampl, self.norm))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
 
@@ -298,7 +297,7 @@ class AbsorptionGaussian(RegriddableModel1D):
         ArithmeticModel.__init__(self, name, (self.fwhm, self.pos,
                                               self.ewidth, self.limit))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
 
@@ -371,7 +370,7 @@ class AbsorptionLorentz(RegriddableModel1D):
         ArithmeticModel.__init__(self, name,
                                  (self.fwhm, self.pos, self.ewidth))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
 
@@ -441,7 +440,7 @@ class EmissionLorentz(RegriddableModel1D):
         ArithmeticModel.__init__(self, name, (self.fwhm, self.pos,
                                               self.flux, self.kurt))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
 
@@ -521,7 +520,7 @@ class OpticalGaussian(RegriddableModel1D):
         ArithmeticModel.__init__(self, name, (self.fwhm, self.pos,
                                               self.tau, self.limit))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
 
@@ -613,7 +612,7 @@ class EmissionGaussian(RegriddableModel1D):
                                  (self.fwhm, self.pos, self.flux,
                                   self.skew, self.limit))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
 
@@ -700,7 +699,7 @@ class BlackBody(RegriddableModel1D):
         ArithmeticModel.__init__(self, name,
                                  (self.refer, self.ampl, self.temperature))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
         c1 = 1.438786e8
@@ -777,7 +776,7 @@ class Bremsstrahlung(RegriddableModel1D):
         ArithmeticModel.__init__(self, name,
                                  (self.refer, self.ampl, self.temperature))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
         if 0.0 == p[0]:
@@ -836,7 +835,7 @@ class BrokenPowerlaw(RegriddableModel1D):
                                  (self.refer, self.ampl, self.index1,
                                   self.index2))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         if 0.0 == p[0]:
             raise ValueError('model evaluation failed, ' +
@@ -881,7 +880,7 @@ class CCM(RegriddableModel1D):
     ----------
 
     .. [1] Cardelli, Clayton, & Mathis, 1989, ApJ, 345, 245-256.
-           http://adsabs.harvard.edu/abs/1989ApJ...345..245C
+           https://adsabs.harvard.edu/abs/1989ApJ...345..245C
 
     """
 
@@ -891,7 +890,7 @@ class CCM(RegriddableModel1D):
 
         ArithmeticModel.__init__(self, name, (self.ebv, self.r))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
         y = numpy.zeros_like(x)
@@ -1023,7 +1022,7 @@ class LogAbsorption(RegriddableModel1D):
         ArithmeticModel.__init__(self, name, (self.fwhm, self.pos,
                                               self.tau))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
 
@@ -1115,8 +1114,9 @@ class LogEmission(RegriddableModel1D):
         ArithmeticModel.__init__(self, name,
                                  (self.fwhm, self.pos, self.flux,
                                   self.skew))
+        self.cache = 0
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
 
@@ -1210,7 +1210,7 @@ class Polynomial(RegriddableModel1D):
         pars.append(self.offset)
         ArithmeticModel.__init__(self, name, pars)
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
         y = numpy.zeros_like(x)
@@ -1262,7 +1262,7 @@ class Powerlaw(RegriddableModel1D):
         ArithmeticModel.__init__(self, name,
                                  (self.refer, self.ampl, self.index))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         if 0.0 == p[0]:
             raise ValueError('model evaluation failed, ' +
@@ -1329,7 +1329,7 @@ class Recombination(RegriddableModel1D):
                                  (self.refer, self.ampl,
                                   self.temperature, self.fwhm))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         if 0.0 == p[0]:
             raise ValueError('model evaluation failed, ' +
@@ -1375,7 +1375,7 @@ class XGal(RegriddableModel1D):
     ----------
 
     .. [1] Calzetti, Kinney, Storchi-Bergmann, 1994, ApJ, 429, 582
-           http://adsabs.harvard.edu/abs/1994ApJ...429..582C
+           https://adsabs.harvard.edu/abs/1994ApJ...429..582C
 
     """
 
@@ -1384,7 +1384,7 @@ class XGal(RegriddableModel1D):
 
         ArithmeticModel.__init__(self, name, (self.ebv,))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
 
@@ -1446,7 +1446,7 @@ class FM(RegriddableModel1D):
     ----------
 
     .. [1] Fitzpatrick and Massa 1988
-           http://adsabs.harvard.edu/abs/1988ApJ...328..734F
+           https://adsabs.harvard.edu/abs/1988ApJ...328..734F
 
     """
 
@@ -1462,7 +1462,7 @@ class FM(RegriddableModel1D):
                                               self.width, self.c1, self.c2,
                                               self.c3, self.c4))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
         x = 10000. / x
@@ -1505,7 +1505,7 @@ class LMC(RegriddableModel1D):
     ----------
 
     .. [1] Howarth 1983 MNRAS, 203, 301
-           http://adsabs.harvard.edu/abs/1983MNRAS.203..301H
+           https://adsabs.harvard.edu/abs/1983MNRAS.203..301H
 
     """
 
@@ -1515,7 +1515,7 @@ class LMC(RegriddableModel1D):
 
         ArithmeticModel.__init__(self, name, (self.ebv,))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
         # convert from wavelength in Angstroms to 1/microns
@@ -1574,7 +1574,7 @@ class SM(RegriddableModel1D):
     ----------
 
     .. [1] Savage & Mathis, 1979, ARA&A, 17, 73-111
-           http://adsabs.harvard.edu/abs/1979ARA%26A..17...73S
+           https://adsabs.harvard.edu/abs/1979ARA%26A..17...73S
 
     """
 
@@ -1594,7 +1594,7 @@ class SM(RegriddableModel1D):
 
         ArithmeticModel.__init__(self, name, (self.ebv,))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
         # convert from wavelength in Angstroms to 1/microns
@@ -1633,7 +1633,7 @@ class SMC(RegriddableModel1D):
     ----------
 
     .. [1] Prevot et al. 1984, A&A, 132, 389-392
-           http://adsabs.harvard.edu/abs/1984A%26A...132..389P
+           https://adsabs.harvard.edu/abs/1984A%26A...132..389P
 
     """
 
@@ -1655,7 +1655,7 @@ class SMC(RegriddableModel1D):
 
         ArithmeticModel.__init__(self, name, (self.ebv,))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
         # convert from wavelength in Angstroms to 1/microns
@@ -1735,12 +1735,12 @@ class Seaton(RegriddableModel1D):
     ----------
 
     .. [1] Seaton, M. J. 1979, MNRAS, 187, 73
-           http://adsabs.harvard.edu/abs/1979MNRAS.187P..73S
+           https://adsabs.harvard.edu/abs/1979MNRAS.187P..73S
 
-    .. [2] http://www.stsci.edu/institute/software_hardware/stsdas/synphot
+    .. [2] https://synphot.readthedocs.io/en/latest/
 
     .. [3] Nandy et al., 1975, A&A, 44, 195-203.
-           http://adsabs.harvard.edu/abs/1975A%26A....44..195N
+           https://adsabs.harvard.edu/abs/1975A%26A....44..195N
 
     """
 
@@ -1756,7 +1756,7 @@ class Seaton(RegriddableModel1D):
 
         ArithmeticModel.__init__(self, name, (self.ebv,))
 
-    # @modelCacher1d
+    @modelCacher1d
     def calc(self, p, x, xhi=None, **kwargs):
         x = numpy.asarray(x, dtype=SherpaFloat)
         # convert from wavelength in Angstroms to 1/microns

@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2010, 2016 - 2024
+#  Copyright (C) 2010, 2016-2025
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -285,10 +285,8 @@ hopefully saving time at the expense of using more memory. This is
 most effective when the same model is used with multiple datasets
 which all have the same grid.
 
-The `_use_caching` attribute of the model is used to determine whether
-the cache is used, but this setting can be over-ridden by the startup
-method, which is automatically called by the fit and est_errors
-methods of a `sherpa.fit.Fit` object.
+The `cache` attribute of the model sets the maximum number of
+entries in a cache. Setting it to 0 disables caching for a model.
 
 The `cache_clear` and `cache_status` methods of the `ArithmeticModel`
 and `CompositeModel` classes allow you to clear the cache and display
@@ -335,17 +333,7 @@ from sherpa.utils.numeric_types import SherpaFloat
 from .op import get_precedences_op, get_precedence_expr, \
     get_precedence_lhs, get_precedence_rhs
 from .parameter import Parameter, expand_par
-
-# What routine do we use for the hash in modelCacher1d?  As we do not
-# need cryptographic security go for a "quick" algorithm, but md5 is
-# not guaranteed to always be present.  There has been no attempt to
-# check the run times of these routines for the expected data sizes
-# they will be used with.
-#
-try:
-    from hashlib import md5 as hashfunc
-except ImportError:
-    from hashlib import sha256 as hashfunc
+from hashlib import sha256 as hashfunc
 
 info = logging.getLogger(__name__).info
 warning = logging.getLogger(__name__).warning
@@ -353,7 +341,8 @@ warning = logging.getLogger(__name__).warning
 
 __all__ = ('Model', 'CompositeModel', 'SimulFitModel',
            'ArithmeticConstantModel', 'ArithmeticModel', 'RegriddableModel1D', 'RegriddableModel2D',
-           'UnaryOpModel', 'BinaryOpModel', 'FilterModel', 'modelCacher1d',
+           'UnaryOpModel', 'BinaryOpModel',
+           'modelCacher1d', 'modelCacher',
            'ArithmeticFunctionModel', 'NestedModel', 'MultigridSumModel')
 
 
@@ -386,13 +375,17 @@ def boolean_to_byte(boolean_value: bool) -> bytes:
 
 
 def modelCacher1d(func: Callable) -> Callable:
-    """A decorator to cache 1D ArithmeticModel evaluations.
+    """A decorator to cache ArithmeticModel evaluations.
 
-    Apply to the `calc` method of a 1D model to allow the model
-    evaluation to be cached. The decision is based on the
-    `_use_caching` attribute of the cache along with the `integrate`
+    Apply to the `calc` method of a model to allow the model
+    evaluation to be cached. The decision is based on the `integrate`
     setting, the evaluation grid, parameter values, and the keywords
     sent to the model.
+
+    For historic reasons, this decorator was implemented for 1D models
+    first. However, it is general enough that it works in higher dimensions,
+    too. It can be used as either ``@modelCacher1d`` or ``@modelCacher``;
+    the names are aliases for each other.
 
     Notes
     -----
@@ -407,29 +400,29 @@ def modelCacher1d(func: Callable) -> Callable:
 
         def MyModel(ArithmeticModel):
             ...
-            @modelCacher1d
+            @modelCacher
             def calc(self, p, *args, **kwargs):
                 ...
 
     """
 
     @functools.wraps(func)
-    def cache_model(cls, pars, xlo, *args, **kwargs):
+    def cache_model(cls, pars, *args, **kwargs):
         # Counts all accesses, even those that do not use the cache.
         cache_ctr = cls._cache_ctr
         cache_ctr['check'] += 1
 
         # Short-cut if the cache is not being used.
         #
-        if not cls._use_caching:
-            return func(cls, pars, xlo, *args, **kwargs)
+        if cls.cache == 0:
+            return func(cls, pars, *args, **kwargs)
 
         # Up until Sherpa 4.12.2 we used the kwargs to define the
         # integrate setting, with
         # boolean_to_byte(kwargs.get('integrate', False)) but
         # unfortunately this is used in code like
         #
-        #    @modelCacher1d
+        #    @modelCacher
         #    def calc(..):
         #        kwargs['integrate'] = self.integrate
         #        return somefunc(... **kwargs)
@@ -447,10 +440,9 @@ def modelCacher1d(func: Callable) -> Callable:
             integrate = kwargs.get('integrate', False)
 
         data = [np.array(pars).tobytes(),
-                boolean_to_byte(integrate),
-                np.asarray(xlo).tobytes()]
-        if args:
-            data.append(np.asarray(args[0]).tobytes())
+                boolean_to_byte(integrate)]
+        for arg in args:
+            data.append(np.asarray(arg).tobytes())
 
         # Add any keyword arguments to the list. This will
         # include the xhi named argument if given. Can the
@@ -470,15 +462,13 @@ def modelCacher1d(func: Callable) -> Callable:
 
         # Evaluate the model.
         #
-        vals = func(cls, pars, xlo, *args, **kwargs)
+        vals = func(cls, pars, *args, **kwargs)
 
         # remove first item in queue and remove from cache
-        queue = cls._queue
-        key = queue.pop(0)
-        cache.pop(key, None)
+        # if the cache is full.
+        if len(cache) >= cls.cache:
+            del cache[list(cache.keys())[0]]
 
-        # append newest model values to queue
-        queue.append(digest)
         cache[digest] = vals.copy()
 
         cache_ctr['misses'] += 1
@@ -487,6 +477,8 @@ def modelCacher1d(func: Callable) -> Callable:
 
     return cache_model
 
+
+modelCacher = modelCacher1d
 
 # It is tempting to convert the explicit class names below into calls
 # to super(), but this is problematic since it ends up breaking a
@@ -536,6 +528,8 @@ class Model(NoNewAttributesAfterInit):
     def __init__(self,
                  name: str,
                  pars: Sequence[Parameter] = ()) -> None:
+        if not isinstance(name, str):
+            raise TypeError("The parameter 'name' for a model must be a string but it is a " + str(type(name)) + ".")
         self.name = name
         self.type = self.__class__.__name__.lower()
         self._pars = tuple(pars)
@@ -678,7 +672,7 @@ class Model(NoNewAttributesAfterInit):
     # This allows all models to be used in iteration contexts, whether or
     # not they're composite
     def __iter__(self) -> Iterator[Model]:
-        return iter([self])
+        return iter(self.get_parts())
 
     def __getattr__(self, name: str) -> Any:
         """Access to parameters is case insensitive. Other fields are exact."""
@@ -733,6 +727,110 @@ class Model(NoNewAttributesAfterInit):
         #
         for alias in val.aliases:
             self._par_index[alias] = val
+
+    def get_parts(self,
+                  include_composites : bool = True,
+                  remove_duplicates : bool = False) -> list[Model]:
+        """Return the parts of the model.
+
+        Parameters
+        ----------
+        include_composites : bool, optional
+            If True, include the components of any composite models.
+            If False, only include the top-level components.
+        remove_duplicates : bool, optional
+            If True, remove any duplicate components. This is
+            useful if the same component is used in multiple
+            places in the model.
+
+        Returns
+        -------
+        modellist : list
+            The parts of the model.
+        """
+        # Note:
+        # include_composites and remove_duplicates is not used in the base class,
+        # but it is used in the CompositeModel class.
+        return [self]
+
+    def get_components_by_name(self, name: str) -> list[Model]:
+        """Return the components of the model with the given name.
+
+        Parameters
+        ----------
+        name : str
+            The name of the component to return.
+
+        Returns
+        -------
+        parts : list
+            The components of the model with the given name.
+        """
+        parts = [p for p in self.get_parts(remove_duplicates=True) if p.name == name]
+        if len(parts) == 0:
+            raise KeyError(f"No components found with name '{name}'")
+        return parts
+
+    @staticmethod
+    def _checkfunc(p: Model,  cls: type, subclass_ok: bool = True) -> bool:
+        if subclass_ok:
+            return isinstance(p, cls)
+        return type(p) is cls
+
+    def get_components_by_class(self, cls: type, subclass_ok: bool = True) -> list[Model]:
+        """Return the components of the model with the given type.
+
+        Parameters
+        ----------
+        type : type
+            The type of the component to return.
+        subclass_ok : bool, optional
+            If True, return components that are subclasses of the given
+            type. If False, only return components that are exactly of
+            the given type.
+
+        Returns
+        -------
+        parts: list
+            The components of the model with the given type.
+        """
+        parts = [p for p in self.get_parts(remove_duplicates=True) if self._checkfunc(p, cls, subclass_ok)]
+
+        if len(parts) == 0:
+            raise KeyError(f"No components found with type '{cls}'")
+        return parts
+
+
+    def __getitem__(self, key: Model | str) -> Model | list[Model]:
+        """Return the components of the model with the given name or type.
+
+        .. versionchanged:: 4.17.1
+           Parameter access is now possible with either a string (the name of a model)
+           or a type.
+
+        Parameters
+        ----------
+        key : Model | str
+            The name or type of the component to return.
+
+        Returns
+        -------
+        Model | list[Model]
+            The components of the model with the given name or type.
+            If there is only one component with that name or type then
+            it is returned as a single object, otherwise a list of
+            components is returned.
+        """
+        if isinstance(key, str):
+            out = self.get_components_by_name(key)
+        elif isinstance(key, type):
+            out = self.get_components_by_class(key)
+        else:
+            raise TypeError(f"Invalid key type: {type(key)}")
+        if len(out) == 1:
+            return out[0]
+        return out
+
 
     def startup(self, cache: bool = False) -> None:
         """Called before a model may be evaluated multiple times.
@@ -1016,7 +1114,13 @@ thawedparhardmins, thawedparmaxes
 
     # TODO: should this freeze linked parameters?
     def freeze(self) -> None:
-        """Freeze any thawed parameters of the model."""
+        """Freeze any thawed parameters of the model.
+
+        See Also
+        --------
+        thaw
+
+        """
 
         for p in self.pars:
             p.freeze()
@@ -1027,6 +1131,10 @@ thawedparhardmins, thawedparmaxes
 
         Those parameters that are marked as "always frozen" are
         skipped.
+
+        See Also
+        --------
+        freeze
 
         """
 
@@ -1072,6 +1180,7 @@ class CompositeModel(Model):
     >>> for cpt in mdl:
     ...     print(type(cpt))
     ...
+    <class 'sherpa.models.model.BinaryOpModel'>
     <class 'sherpa.models.model.BinaryOpModel'>
     <class 'sherpa.models.basic.Gauss1D'>
     <class 'sherpa.models.model.BinaryOpModel'>
@@ -1131,28 +1240,38 @@ class CompositeModel(Model):
                         "Falling back to assuming that the model is continuous.\n")
                 self.is_discrete = False
 
-    def __iter__(self) -> Iterator[Model]:
-        return iter(self._get_parts())
+    def get_parts(self,
+                  include_composites : bool = True,
+                  remove_duplicates : bool = False) -> list[Model]:
+        # Docstring inherited from base class
+        parts : list[Model] = []
 
-    def _get_parts(self) -> list[Model]:
-        parts = []
+        # Including itself seems a bit strange if it's a CompositeModel
+        # but is used by sherpa.astro.instrument.has_pha_instance (and
+        # possibly elsewhere).
+        #
+        if include_composites:
+            parts.append(self)
 
         for p in self.parts:
             # A CompositeModel should not hold a reference to itself
             assert (p is not self), f"'{type(self).__name__}' " + \
                 "object holds a reference to itself"
 
-            # Including itself seems a bit strange if it's a CompositeModel
-            # but is used by sherpa.astro.instrument.has_pha_instance (and
-            # possibly elsewhere).
-            #
-            parts.append(p)
-            if isinstance(p, CompositeModel):
-                parts.extend(p._get_parts())
+            parts.extend(p.get_parts(include_composites=include_composites))
 
-        # FIXME: do we want to remove duplicate components from parts?
+        # This trick to remove duplicates requires all components to be hashable.
+        # I think that is always the case and this is safe.
+        if remove_duplicates:
+            return list(dict.fromkeys(parts))
 
         return parts
+
+    _get_parts = get_parts
+    """_get_parts used to be a private method but may have been used outside of the
+    Sherpa code base. It is now public as `get_parts` but we keep this alias for
+    backwards compatibility.
+    """
 
     def startup(self, cache: bool = False) -> None:
         pass
@@ -1355,13 +1474,21 @@ class ArithmeticConstantModel(Model):
         pass
 
 
-def _make_unop(op: Callable, opstr: str) -> Callable:
+# It's hard to come up with a sensible typing rule for the operator
+# in _make_unop/binop so we just use Callable.
+#
+def _make_unop(op: Callable,
+               opstr: str,
+               strformat: str = '{opstr}({arg})') -> Callable:
+    # The default for strformat matches the default in UnaryOpModel
     def func(self):
-        return UnaryOpModel(self, op, opstr)
+        return UnaryOpModel(self, op, opstr, strformat=strformat)
+
     return func
 
 
-def _make_binop(op: Callable, opstr: str) -> tuple[Callable, Callable]:
+def _make_binop(op: Callable,
+                opstr: str) -> tuple[Callable, Callable]:
     def func(self, rhs):
         return BinaryOpModel(self, rhs, op, opstr)
 
@@ -1374,8 +1501,32 @@ def _make_binop(op: Callable, opstr: str) -> tuple[Callable, Callable]:
 class ArithmeticModel(Model):
     """Support combining model expressions and caching results."""
 
-    cache = 5
-    """The maximum size of the cache."""
+    @property
+    def cache(self) -> int:
+        """The maximum number of entries in the cache.
+
+        Changing this value will clear the cache.
+        """
+        return self._cache_size
+
+    @cache.setter
+    def cache(self, val: int) -> None:
+        self._cache_size = val
+        self.cache_clear()
+
+    @property
+    def _use_caching(self) -> bool:
+        return self.cache > 0
+
+    @_use_caching.setter
+    def _use_caching(self, val: bool) -> None:
+        warnings.warn("_use_caching is deprecated."
+                      "Instead, set `cache` to 0 or a positive integer.",
+                      category=DeprecationWarning)
+        if val:
+            self.cache = 5
+        else:
+            self.cache = 0
 
     def __init__(self,
                  name: str,
@@ -1383,16 +1534,12 @@ class ArithmeticModel(Model):
         self.integrate = True
 
         # Model caching ability
-        self.cache = 5  # repeat the class definition
-        self._use_caching = True  # FIXME: reduce number of variables?
-        self.cache_clear()
+        self.cache = 5  # sets all hidden parameters for the cache
+
         Model.__init__(self, name, pars)
 
     def cache_clear(self) -> None:
         """Clear the cache."""
-        # It is not obvious what to set the queue length to
-        self._queue = ['']
-
         self._cache: dict[bytes, np.ndarray] = {}
         self._cache_ctr = {'hits': 0, 'misses': 0, 'check': 0}
 
@@ -1410,7 +1557,7 @@ class ArithmeticModel(Model):
 
         """
         c = self._cache_ctr
-        info(f" {self.name:25s}  size: {len(self._queue):4d}  " +
+        info(f" {self.name:25s}  size: {len(self._cache):4d}  " +
              f"hits: {c['hits']:5d}  misses: {c['misses']:5d}  " +
              f"check: {c['check']:5d}")
 
@@ -1423,44 +1570,78 @@ class ArithmeticModel(Model):
     __add__, __radd__ = _make_binop(np.add, '+')
     __sub__, __rsub__ = _make_binop(np.subtract, '-')
     __mul__, __rmul__ = _make_binop(np.multiply, '*')
-    __div__, __rdiv__ = _make_binop(np.divide, '/')
     __floordiv__, __rfloordiv__ = _make_binop(np.floor_divide, '//')
     __truediv__, __rtruediv__ = _make_binop(np.true_divide, '/')
     __mod__, __rmod__ = _make_binop(np.remainder, '%')
     __pow__, __rpow__ = _make_binop(np.power, '**')
 
-    def __setstate__(self, state):
-        self.__dict__.update(state)
+    numpy_binop_with_symbols = {
+        np.add: '+',
+        np.subtract: '-',
+        np.multiply: '*',
+        np.divide: '/',
+        np.floor_divide: '//',
+        np.true_divide: '/',
+        np.remainder: '%',
+        np.power: '**',
+    }
 
-        if '_use_caching' not in state:
-            self.__dict__['_use_caching'] = True
-
-        if '_queue' not in state:
-            self.__dict__['_queue'] = ['']
-
-        if '_cache' not in state:
-            self.__dict__['_cache'] = {}
-            self.__dict__['_cache_ctr'] = {'hits': 0, 'misses': 0, 'check': 0}
-
-        if 'cache' not in state:
-            self.__dict__['cache'] = 5
-
-    def __getitem__(self, filter):
-        return FilterModel(self, filter)
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        if not method == '__call__':
+            return NotImplemented
+        if ufunc.nout != 1:
+            return NotImplemented
+        if hasattr(np, ufunc.__name__):
+            name = f"numpy.{ufunc.__name__}"
+        else:
+            # Unfortunately, there is no ufunc.__module__ we could use
+            # This could be a ufunc from e.g. scipy or generated from an
+            # arbitrary Python function with numpy.frompyfunc.
+            # In the latter case, the name will be something like
+            # "func (vectorized)", which looks confusing in our string
+            # representation, so we simplify it.
+            name = ufunc.__name__.replace(' (vectorized)', '')
+        if ufunc.nin == 1:
+            return UnaryOpModel(inputs[0], ufunc, name)
+        if ufunc.nin == 2:
+            if ufunc in self.numpy_binop_with_symbols:
+                # We want to replace certain numpy functions with symbols
+                # to make the expression more readable.
+                # For example, `np.multiply(a, b)` should be displayed as
+                # `a * b`.
+                # In many cases, `a * b` will trigger the __mul__ method
+                # of the ArithmeticModel, which will return a BinaryOpModel
+                # with the symbol `*`.
+                # This works where both `a` and `b` are ArithmeticModels or when
+                # e.g. `a` is a Python float and `b` is an ArithmeticModel.
+                # However, that is not the case if `a` is some other objects that
+                # does have an `__array_ufunc__` method itself, but raises an
+                # NotImplemented error when called with an ArtihmeticModel.
+                # In that case, the `__array_ufunc__` method of the other object
+                # will be called, and, when it fails, it will fall back to call
+                # the `__array_ufunc__` method of the ArithmeticModel.
+                # This leads to be surprising behavior that
+                # `float(0.5) * model` will be displayed as `0.5 * model`
+                # while `np.float64(0.5) * model` will be displayed as
+                # `numpy.multiply(0.5, model)`.
+                # To avoid this, we explicity set the display for ufuncs like
+                # `np.multiply` to use the symbol `*`.
+                name = self.numpy_binop_with_symbols[ufunc]
+                strformat = '{lhs} {opstr} {rhs}'
+            else:
+                strformat = '{opstr}({lhs}, {rhs})'
+            return BinaryOpModel(inputs[0], inputs[1], ufunc, name,
+                                 strformat=strformat)
+        return NotImplemented
 
     def startup(self, cache: bool = False) -> None:
-        self.cache_clear()
-        self._use_caching = cache
-        if int(self.cache) <= 0:
-            return
-
-        self._queue = [''] * int(self.cache)
-        frozen = np.array([par.frozen for par in self.pars], dtype=bool)
-        if len(frozen) > 0 and frozen.all():
-            self._use_caching = cache
+        if cache:
+            self.cache_clear()
+        else:
+            self.cache = 0
 
     def teardown(self) -> None:
-        self._use_caching = False
+        pass
 
     def apply(self, outer, *otherargs, **otherkwargs):
         return NestedModel(outer, self, *otherargs, **otherkwargs)
@@ -1536,6 +1717,10 @@ class UnaryOpModel(CompositeModel, ArithmeticModel):
         The ufunc to apply to the model values.
     opstr : str
         The symbol used to represent the operator.
+    strformat : str
+        Format string for printing this operation. Elements
+        that can be used are `arg` and `opstr`, e.g.
+        `strformat='{opstr}({arg})'`.
 
     Attributes
     ----------
@@ -1567,16 +1752,14 @@ class UnaryOpModel(CompositeModel, ArithmeticModel):
     def __init__(self,
                  arg: Any,
                  op: Callable,
-                 opstr: str) -> None:
+                 opstr: str,
+                 strformat: str = '{opstr}({arg})') -> None:
         self.arg = self.wrapobj(arg)
         self.op = op
-        self.opstr = opstr
         self.opprec = get_precedences_op(op)[0]
 
-        # We do not simplify this (e.g. remove brackets if self.arg
-        # is not a composite model).
-        #
-        name = f'{opstr}({self.arg.name})'
+        name = self.arg.name
+        name = strformat.format(opstr=opstr, arg=name)
         CompositeModel.__init__(self, name, (self.arg,))
 
     def calc(self, p: Sequence[SupportsFloat],
@@ -1609,6 +1792,10 @@ class BinaryOpModel(CompositeModel, RegriddableModel):
         The ufunc which combines two array values.
     opstr : str
         The symbol used to represent the operator.
+    strformat : str
+        Format string for printing this operation. Elements
+        that can be used are `lhs`, `rhs`, and `opstr`, e.g.
+        `strformat='{opstr}({lhs}, {rhs})'`.
 
     See Also
     --------
@@ -1633,24 +1820,40 @@ class BinaryOpModel(CompositeModel, RegriddableModel):
                  lhs: Any,
                  rhs: Any,
                  op: Callable,
-                 opstr: str) -> None:
+                 opstr: str,
+                 strformat: str = '{lhs} {opstr} {rhs}') -> None:
         self.lhs = self.wrapobj(lhs)
         self.rhs = self.wrapobj(rhs)
         self.op = op
-        self.opstr = opstr
 
         p, a =  get_precedences_op(op)
         self.opprec = p
 
-        # Simplify the expression if possible.
+        # Is this an infix or prefix operator? This could be specified
+        # explicitly (and, in fact, could replace the use of the
+        # strformat argument), but for now the behaviour is inferred
+        # by assuming that a prefix operator has strformat beginning
+        # with '{opstr}(. This heuristic is not perfect, but should be
+        # sufficient for our needs.
         #
-        lp = get_precedence_expr(self.lhs)
-        rp = get_precedence_expr(self.rhs)
+        if strformat.startswith("{opstr}("):
+            # This is a prefix form so we do not need to worry about
+            # adding brackets around the lhs and rhs terms.
+            #
+            lstr = self.lhs.name
+            rstr = self.rhs.name
 
-        lstr = get_precedence_lhs(self.lhs.name, lp, p, a)
-        rstr = get_precedence_rhs(self.rhs.name, opstr, rp, p)
+        else:
+            # Simplify the expression if possible.
+            #
+            lp = get_precedence_expr(self.lhs)
+            rp = get_precedence_expr(self.rhs)
 
-        name = f'{lstr} {opstr} {rstr}'
+            lstr = get_precedence_lhs(self.lhs.name, lp, p, a)
+            rstr = get_precedence_rhs(self.rhs.name, opstr, rp, p)
+
+
+        name = strformat.format(lhs=lstr, rhs=rstr, opstr=opstr)
         CompositeModel.__init__(self, name, (self.lhs, self.rhs))
 
     def regrid(self, *args, **kwargs):
@@ -1687,46 +1890,6 @@ class BinaryOpModel(CompositeModel, RegriddableModel):
                              f"'{type(self.rhs).__name__}: {len(rhs)}'") from ve
         return val
 
-
-# TODO: do we actually make use of this functionality anywhere?
-# We only have 1 test that checks this class, and it is an existence
-# test (check that it works), not that it is used anywhere.
-#
-class FilterModel(CompositeModel, ArithmeticModel):
-
-    def __init__(self, model, filter):
-        self.model = model
-        self.filter = filter
-
-        if isinstance(filter, tuple):
-            filter_str = ','.join([self._make_filter_str(f) for f in filter])
-        else:
-            filter_str = self._make_filter_str(filter)
-
-        CompositeModel.__init__(self,
-                                f'({self.model.name})[{filter_str}]',
-                                (self.model,))
-
-    @staticmethod
-    def _make_filter_str(filter):
-        if not isinstance(filter, slice):
-            if filter is Ellipsis:
-                return '...'
-            return str(filter)
-
-        s = ''
-        if filter.start is not None:
-            s += str(filter.start)
-        s += ':'
-        if filter.stop is not None:
-            s += str(filter.stop)
-        if filter.step is not None:
-            s += f':{filter.step}'
-
-        return s
-
-    def calc(self, p, *args, **kwargs):
-        return self.model.calc(p, *args, **kwargs)[self.filter]
 
 
 class ArithmeticFunctionModel(Model):

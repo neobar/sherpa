@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2007, 2015, 2016, 2019 - 2021, 2023, 2024
+#  Copyright (C) 2007, 2015, 2016, 2019-2021, 2023-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -18,18 +18,27 @@
 #  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 #
 
-from itertools import chain
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 import logging
+from typing import Any, Protocol, SupportsFloat, TypeVar
+import warnings
 
 import numpy as np
 from numpy.linalg import LinAlgError
 
-from sherpa.utils import NoNewAttributesAfterInit, print_fields, Knuth_close, \
-    is_iterable, list_to_open_interval, quad_coef, \
-    demuller, zeroin, OutOfBoundErr, FuncCounter
-from sherpa.utils.parallel import multi, ncpus, context, process_tasks
+from sherpa.stats import StatCallback
+from sherpa.utils import NoNewAttributesAfterInit, \
+    FuncCounter, OutOfBoundErr, Knuth_close, \
+    print_fields, list_to_open_interval, quad_coef, \
+    demuller, zeroin
+from sherpa.utils.parallel import SupportsLock, SupportsProcess, \
+    SupportsQueue, multi, ncpus, context, process_tasks
+from sherpa.utils.types import ArrayType, FitFunc, StatFunc
 
-import sherpa.estmethods._est_funcs
+from . import _est_funcs  # type: ignore
 
 
 # TODO: this should not be set globally
@@ -41,6 +50,22 @@ __all__ = ('EstNewMin', 'Covariance', 'Confidence',
            'est_hardmax', 'est_hardminmax', 'est_newmin', 'est_maxiter',
            'est_hitnan')
 
+
+T = TypeVar('T')
+
+warning = logging.getLogger(__name__).warning
+
+
+# The return type for the estimation routines.
+#
+# It looks like the limits can be numbers or None.
+#
+ArrayVal = Sequence[SupportsFloat | None] | np.ndarray
+EstReturn = tuple[ArrayVal, ArrayVal,
+                  Sequence[int | None] | np.ndarray,
+                  int, np.ndarray | None]
+
+
 est_success = 0
 est_failure = 1
 est_hardmin = 2
@@ -50,55 +75,23 @@ est_newmin = 5
 est_maxiter = 6
 est_hitnan = 7
 
-# For every method listed here, we have the same goal:  derive confidence
-# limits for thawed parameters.  Thawed parameters are allowed to vary
-# during a fit; when a model has been fit to data, then the current
-# parameter values are presumably the best-fit values.  Think of the
-# best-fit values as being at the lowest point in a valley in parameter
-# space--any step away, in any direction, means a worse fit (i.e., the
-# value of the fit statistic is greater).  Confidence limits tell you
-# how well constrained those best fit values are; i.e., are we in a deep,
-# narrow valley in parameter space?  If so, we can be confident the limits
-# are small.  But if the valley is shallow and broad, then the confidence
-# limits will also be very broad.
-#
-# Every method is passed the same information:
-#  the current values of all thawed parameters;
-#  the soft limits of all thawed parameters;
-#  the hard limits of all thawed parameters;
-#  the list of parameters for which we are actually want confidence
-#    limits (this can be a subset of all thawed parameters)
-#  a reference to the statistic function;
-#  a reference to the fitting function.
 
-
-# class EstMethodError(SherpaError):
-#    "Reached an error while computing parameter confidence limits"
-#    pass
-#
-# class EstHardMin(EstMethodError):
-#    "Reached a parameter hard minimum"
-#    pass
-#
-# class EstHardMax(EstMethodError):
-#    "Reached a parameter hard maximum"
-#    pass
+# This class is used to send around the "new parameter values" in
+# sherpa.fit.Fit.est_errors.
 #
 class EstNewMin(Exception):
-
     "Reached a new minimum fit statistic"
     pass
-#
-# class EstMaxIter(EstMethodError):
-#    "Reached maximum iterations in scaling function"
-#    pass
-#
-# class EstNaN(EstMethodError):
-#    "Reached a NaN during computation"
-#    pass
 
 
 class EstMethod(NoNewAttributesAfterInit):
+    """Estimate errors on a set of parameters.
+
+    .. versionchanged:: 4.17.1
+       The estfunc argument is now unused and will be removed in a
+       later release.
+
+    """
 
     # defined pre-instantiation for pickling
     config = {'sigma': 1,
@@ -106,16 +99,22 @@ class EstMethod(NoNewAttributesAfterInit):
               'maxiters': 200,
               'soft_limits': False}
 
-    def __init__(self, name, estfunc):
-        self._estfunc = estfunc
+    def __init__(self,
+                 name: str,
+                 estfunc: Any = None
+                 ) -> None:
         self.name = name
+
+        if estfunc is not None:
+            warnings.warn("EstMethod: the estfunc argument is deprecated",
+                          DeprecationWarning)
 
         # config should be defined pre-instantiation for pickling
         # however, for some unknown reason membership in self.__dict__
         # requires declaration in __init__()
         self.config = self.config.copy()
 
-        NoNewAttributesAfterInit.__init__(self)
+        super().__init__()
 
     def __getattr__(self, name):
         if name in self.__dict__.get('config', ()):
@@ -128,10 +127,10 @@ class EstMethod(NoNewAttributesAfterInit):
         else:
             NoNewAttributesAfterInit.__setattr__(self, name, val)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"<{type(self).__name__} error-estimation method instance '{self.name}'>"
 
-    def __str__(self):
+    def __str__(self) -> str:
         # Put name first always
         keylist = list(self.config.keys())
         keylist = ['name'] + keylist
@@ -144,21 +143,87 @@ class EstMethod(NoNewAttributesAfterInit):
         self.__dict__.update(state)
 
         # obtain config values from object class
-        # TODO: pylint points out there's no name or estfunc set for
+        # TODO: pylint points out there's no name set for
         #       the initialization call
         self.__dict__['config'] = getattr(self.__class__(), 'config', {})
 
         # update new config dict with user defined from old
         self.__dict__['config'].update(state.get('config', {}))
 
-    def compute(self, statfunc, fitfunc, pars,
-                parmins, parmaxes, parhardmins,
-                parhardmaxes, limit_parnums, freeze_par, thaw_par,
-                report_progress, get_par_name,
-                statargs=(), statkwargs={}):
+    def compute(self,
+                statfunc: StatFunc,
+                fitfunc: FitFunc,
+                *,
+                pars: np.ndarray,
+                parmins: np.ndarray,
+                parmaxes: np.ndarray,
+                parhardmins: np.ndarray,
+                parhardmaxes: np.ndarray,
+                limit_parnums: np.ndarray,  # integers
+                freeze_par: Callable,
+                thaw_par: Callable,
+                report_progress: Callable,
+                get_par_name: Callable,
+                statargs: Any = None,
+                statkwargs: Any = None
+                ) -> EstReturn:
+        """Estimate the error range.
 
-        def stat_cb(pars):
-            return statfunc(pars)[0]
+        .. versionchanged:: 4.17.1
+           All arguments other than statfunc and fitfunc are now
+           keyword-only.
+
+        Notes
+        -----
+        The statargs and statkwargs arguments are currently unused.
+
+        """
+
+        # This does not use abc.abstractmethod as inheriting from
+        # NoNewAttributesAfterInit.
+        #
+        raise NotImplementedError()
+
+
+class Covariance(EstMethod):
+    """The covariance method for estimating errors."""
+
+    def __init__(self, name: str = 'covariance') -> None:
+        super().__init__(name)
+
+    def compute(self,
+                statfunc: StatFunc,
+                fitfunc: FitFunc,
+                *,
+                pars: np.ndarray,
+                parmins: np.ndarray,
+                parmaxes: np.ndarray,
+                parhardmins: np.ndarray,
+                parhardmaxes: np.ndarray,
+                limit_parnums: np.ndarray,
+                freeze_par: Callable,
+                thaw_par: Callable,
+                report_progress: Callable,
+                get_par_name: Callable,
+                statargs: Any = None,
+                statkwargs: Any = None
+                ) -> EstReturn:
+        """Estimate the error range.
+
+        .. versionchanged:: 4.17.1
+           All arguments other than statfunc and fitfunc are now
+           keyword-only.
+
+        Notes
+        -----
+        The statargs and statkwargs arguments are currently unused.
+
+        """
+
+        if statargs is not None or statkwargs is not None:
+            warning("statargs/kwargs set but values unused")
+
+        stat_cb = StatCallback(statfunc)
 
         def fit_cb(scb, pars, parmins, parmaxes, i):
             # parameter i is a no-op usually
@@ -173,20 +238,69 @@ class EstMethod(NoNewAttributesAfterInit):
 
         remin = -1.0
         tol = -1.0
-        return self._estfunc(pars, parmins, parmaxes, parhardmins,
-                             parhardmaxes, self.sigma, self.eps,
-                             tol,
-                             self.maxiters, remin, limit_parnums,
-                             stat_cb, fit_cb, report_progress)
+        return covariance(pars,
+                          parmins=parmins,
+                          parmaxes=parmaxes,
+                          parhardmins=parhardmins,
+                          parhardmaxes=parhardmaxes,
+                          sigma=self.sigma,
+                          eps=self.eps,
+                          tol=tol,
+                          maxiters=self.maxiters,
+                          remin=remin,
+                          limit_parnums=limit_parnums,
+                          stat_cb=stat_cb,
+                          fit_cb=fit_cb,
+                          report_progress=report_progress)
 
 
-class Covariance(EstMethod):
+# This is not expected to be used outside this module.
+# It is used by both Confidence and Projection.
+#
+@dataclass
+class _EstFit:
+    """Fit the data and return the best-fit statistic for a fixed parameter.
 
-    def __init__(self, name='covariance'):
-        EstMethod.__init__(self, name, covariance)
+    .. versionadded:: 4.18.0
+
+    """
+
+    fitfunc: FitFunc
+    statfunc: StatFunc
+    freeze_par: Callable
+    thaw_par: Callable
+
+    def __call__(self,
+                 pars: np.ndarray,
+                 parmins: np.ndarray,
+                 parmaxes: np.ndarray,
+                 i: int
+                 ) -> float:
+
+            # freeze model parameter i
+            (current_pars,
+             current_parmins,
+             current_parmaxes) = self.freeze_par(pars, parmins, parmaxes, i)
+
+            fit_pars = self.fitfunc(self.statfunc, current_pars,
+                                    current_parmins,
+                                    current_parmaxes)[1]
+
+            # TODO: is this comment still valid?
+            #
+            # If stat is not chi-squared, and fit method is
+            # lmdif, need to recalculate stat at end, just
+            # like in sherpa/sherpa/fit.py:fit()
+            stat = self.statfunc(fit_pars)[0]
+            # stat = fitfunc(scb, pars, parmins, parmaxes)[2]
+
+            # thaw model parameter i
+            self.thaw_par(i)
+            return stat
 
 
 class Confidence(EstMethod):
+    """The confidence method for estimating errors."""
 
     # defined pre-instantiation for pickling
     _added_config = {'remin': 0.01,
@@ -199,40 +313,48 @@ class Confidence(EstMethod):
                      'verbose': False,
                      'openinterval': False}
 
-    def __init__(self, name='confidence'):
-        EstMethod.__init__(self, name, confidence)
+    def __init__(self, name: str = 'confidence') -> None:
+        super().__init__(name)
 
         # Update EstMethod.config dict with Confidence specifics
         self.config.update(self._added_config)
 
-    def compute(self, statfunc, fitfunc, pars,
-                parmins, parmaxes, parhardmins,
-                parhardmaxes, limit_parnums, freeze_par, thaw_par,
-                report_progress, get_par_name,
-                statargs=(), statkwargs={}):
+    def compute(self,
+                statfunc: StatFunc,
+                fitfunc: FitFunc,
+                *,
+                pars: np.ndarray,
+                parmins: np.ndarray,
+                parmaxes: np.ndarray,
+                parhardmins: np.ndarray,
+                parhardmaxes: np.ndarray,
+                limit_parnums: np.ndarray,  # integers
+                freeze_par: Callable,
+                thaw_par: Callable,
+                report_progress: Callable,
+                get_par_name: Callable,
+                statargs: Any = None,
+                statkwargs: Any = None
+                ) -> EstReturn:
 
-        def stat_cb(pars):
-            return statfunc(pars)[0]
+        """Estimate the error range.
 
-        def fit_cb(pars, parmins, parmaxes, i):
-            # freeze model parameter i
-            (current_pars,
-             current_parmins,
-             current_parmaxes) = freeze_par(pars, parmins, parmaxes, i)
+        .. versionchanged:: 4.17.1
+           All arguments other than statfunc and fitfunc are now
+           keyword-only.
 
-            fit_pars = fitfunc(statfunc, current_pars,
-                               current_parmins,
-                               current_parmaxes)[1]
-            # If stat is not chi-squared, and fit method is
-            # lmdif, need to recalculate stat at end, just
-            # like in sherpa/sherpa/fit.py:fit()
-            stat = statfunc(fit_pars)[0]
-            # stat = fitfunc(scb, pars, parmins, parmaxes)[2]
-            # thaw model parameter i
-            thaw_par(i)
-            return stat
+        Notes
+        -----
+        The statargs and statkwargs arguments are currently unused.
+        """
 
-        #
+        if statargs is not None or statkwargs is not None:
+            warning("statargs/kwargs set but values unused")
+
+        stat_cb = StatCallback(statfunc)
+        fit_cb = _EstFit(fitfunc=fitfunc, statfunc=statfunc,
+                         freeze_par=freeze_par, thaw_par=thaw_par)
+
         # convert stat call back to have the same signature as fit call back
         #
         def stat_cb_extra_args(fcn):
@@ -246,15 +368,30 @@ class Confidence(EstMethod):
         else:
             fitcb = fit_cb
 
-        return self._estfunc(pars, parmins, parmaxes, parhardmins,
-                             parhardmaxes, self.sigma, self.eps,
-                             self.tol, self.maxiters, self.remin,
-                             self.verbose, limit_parnums,
-                             statcb, fitcb, report_progress, get_par_name,
-                             self.parallel, self.numcores, self.openinterval)
+        return confidence(pars,
+                          parmins=parmins,
+                          parmaxes=parmaxes,
+                          parhardmins=parhardmins,
+                          parhardmaxes=parhardmaxes,
+                          sigma=self.sigma,
+                          eps=self.eps,
+                          tol=self.tol,
+                          maxiters=self.maxiters,
+                          remin=self.remin,
+                          verbose=self.verbose,
+                          limit_parnums=limit_parnums,
+                          stat_cb=statcb,
+                          fit_cb=fitcb,
+                          report_progress=report_progress,
+                          get_par_name=get_par_name,
+                          do_parallel=self.parallel,
+                          numcores=self.numcores,
+                          open_interval=self.openinterval)
+
 
 
 class Projection(EstMethod):
+    """The projection method for estimating errors."""
 
     # defined pre-instantiation for pickling
     _added_config = {'remin': 0.01,
@@ -265,52 +402,87 @@ class Projection(EstMethod):
                      'max_rstat': 3,
                      'tol': 0.2}
 
-    def __init__(self, name='projection'):
-        EstMethod.__init__(self, name, projection)
+    def __init__(self, name: str = 'projection') -> None:
+        super().__init__(name)
 
         # Update EstMethod.config dict with Projection specifics
         self.config.update(self._added_config)
 
-    def compute(self, statfunc, fitfunc, pars,
-                parmins, parmaxes, parhardmins,
-                parhardmaxes, limit_parnums, freeze_par, thaw_par,
-                report_progress, get_par_name,
-                statargs=(), statkwargs={}):
+    def compute(self,
+                statfunc: StatFunc,
+                fitfunc: FitFunc,
+                *,
+                pars: np.ndarray,
+                parmins: np.ndarray,
+                parmaxes: np.ndarray,
+                parhardmins: np.ndarray,
+                parhardmaxes: np.ndarray,
+                limit_parnums: np.ndarray,  # integers
+                freeze_par: Callable,
+                thaw_par: Callable,
+                report_progress: Callable,
+                get_par_name: Callable,
+                statargs: Any = None,
+                statkwargs: Any = None
+                ) -> EstReturn:
+        """Estimate the error range.
+
+        .. versionchanged:: 4.17.1
+           All arguments other than statfunc and fitfunc are now
+           keyword-only.
+
+        Notes
+        -----
+        The statargs and statkwargs arguments are currently unused.
+
+        """
+
+        if statargs is not None or statkwargs is not None:
+            warning("statargs/kwargs set but values unused")
 
         if fitfunc is None:
             raise TypeError("fitfunc should not be none")
 
-        def stat_cb(pars):
-            return statfunc(pars)[0]
+        stat_cb = StatCallback(statfunc)
+        fit_cb = _EstFit(fitfunc=fitfunc, statfunc=statfunc,
+                         freeze_par=freeze_par, thaw_par=thaw_par)
 
-        def fit_cb(pars, parmins, parmaxes, i):
-            # freeze model parameter i
-            (current_pars,
-             current_parmins,
-             current_parmaxes) = freeze_par(pars, parmins, parmaxes, i)
-            fit_pars = fitfunc(statfunc, current_pars,
-                               current_parmins,
-                               current_parmaxes)[1]
-            # If stat is not chi-squared, and fit method is
-            # lmdif, need to recalculate stat at end, just
-            # like in sherpa/sherpa/fit.py:fit()
-            stat = statfunc(fit_pars)[0]
-            # stat = fitfunc(scb, pars, parmins, parmaxes)[2]
-            # thaw model parameter i
-            thaw_par(i)
-            return stat
-
-        return self._estfunc(pars, parmins, parmaxes, parhardmins,
-                             parhardmaxes, self.sigma, self.eps,
-                             self.tol,
-                             self.maxiters, self.remin, limit_parnums,
-                             stat_cb, fit_cb, report_progress, get_par_name,
-                             self.parallel, self.numcores)
+        return projection(pars,
+                          parmins=parmins,
+                          parmaxes=parmaxes,
+                          parhardmins=parhardmins,
+                          parhardmaxes=parhardmaxes,
+                          sigma=self.sigma,
+                          eps=self.eps,
+                          tol=self.tol,
+                          maxiters=self.maxiters,
+                          remin=self.remin,
+                          limit_parnums=limit_parnums,
+                          stat_cb=stat_cb,
+                          fit_cb=fit_cb,
+                          report_progress=report_progress,
+                          get_par_name=get_par_name,
+                          do_parallel=self.parallel,
+                          numcores=self.numcores)
 
 
-def covariance(pars, parmins, parmaxes, parhardmins, parhardmaxes, sigma, eps,
-               tol, maxiters, remin, limit_parnums, stat_cb, fit_cb,
-               report_progress):
+def covariance(pars: np.ndarray,
+               parmins: np.ndarray,
+               parmaxes: np.ndarray,
+               parhardmins: np.ndarray,
+               parhardmaxes: np.ndarray,
+               sigma: float,
+               eps: float,
+               tol: float,
+               maxiters: int,
+               remin: float,
+               limit_parnums: np.ndarray,  # integers
+               stat_cb: Callable,
+               fit_cb: Callable,
+               report_progress: Callable
+               ) -> EstReturn:
+    """Estimate errors using the covariance method."""
+
     # Do nothing with tol
     # Do nothing with report_progress (generally fast enough we don't
     # need to report back per-parameter progress)
@@ -348,8 +520,6 @@ def covariance(pars, parmins, parmaxes, parhardmins, parhardmaxes, sigma, eps,
     # of order 1.0, and an error of order 10^-30, for example.  The
     # simpler inv function for inverting matrices does not appear to
     # have the same issue.
-
-    inv_info = None
 
     try:
         inv_info = np.linalg.inv(info)
@@ -406,9 +576,104 @@ def covariance(pars, parmins, parmaxes, parhardmins, parhardmaxes, sigma, eps,
             np.array(error_flags), 0, inv_info)
 
 
-def projection(pars, parmins, parmaxes, parhardmins, parhardmaxes, sigma, eps,
-               tol, maxiters, remin, limit_parnums, stat_cb, fit_cb,
-               report_progress, get_par_name, do_parallel, numcores):
+# Use a class purely to make it easy to separate the setup arguments
+# from those needed to call the per-parameter routine while still
+# allowing multiprocessing to work with non-fork methods.
+#
+# As it's not clear what all the types of the values should be
+# this is not written as a dataclass.
+#
+class ProjFunc:
+    """Evaluate an individual parameter with the projection routine."""
+
+    def __init__(self,
+                 *,
+                 stat_cb,
+                 fit_cb,
+                 pars,
+                 parmins,
+                 parmaxes,
+                 parhardmins,
+                 parhardmaxes,
+                 sigma: float,
+                 eps: float,
+                 tol: float,
+                 maxiters: int,
+                 remin,
+                 report_progress
+                 ) -> None:
+        self.stat_cb = stat_cb
+        self.fit_cb = fit_cb
+        self.pars = pars
+        self.parmins = parmins
+        self.parmaxes = parmaxes
+        self.parhardmins = parhardmins
+        self.parhardmaxes = parhardmaxes
+        self.sigma = sigma
+        self.eps = eps
+        self.tol = tol
+        self.maxiters = maxiters
+        self.remin = remin
+        self.report_progress = report_progress
+
+    # Matches LocalEstFunc
+    #
+    def __call__(self,
+                 counter: int,  # unused
+                 singleparnum: int,
+                 lock: SupportsLock | None = None
+                 ) -> tuple[SupportsFloat, SupportsFloat, int, int, None]:
+        """Evaluate the projection for a single parameter."""
+
+        proj_func = _est_funcs.projection
+
+        try:
+            singlebounds = proj_func(self.pars, self.parmins,
+                                     self.parmaxes, self.parhardmins,
+                                     self.parhardmaxes, self.sigma,
+                                     self.eps, self.tol,
+                                     self.maxiters, self.remin,
+                                     [singleparnum], self.stat_cb,
+                                     self.fit_cb)
+
+        except EstNewMin as emin:
+            # catch the EstNewMin exception and attach the modified
+            # parameter values to the exception obj.  These modified
+            # parvals determine the new lower statistic.
+            raise EstNewMin(self.pars) from emin
+
+        if lock is not None:
+            lock.acquire()
+
+        self.report_progress(singleparnum, singlebounds[0],
+                             singlebounds[1])
+
+        if lock is not None:
+            lock.release()
+
+        return (singlebounds[0][0], singlebounds[1][0],
+                singlebounds[2][0], singlebounds[3], None)
+
+
+def projection(pars: np.ndarray,
+               parmins: np.ndarray,
+               parmaxes: np.ndarray,
+               parhardmins: np.ndarray,
+               parhardmaxes: np.ndarray,
+               sigma: float,
+               eps: float,
+               tol: float,
+               maxiters: int,
+               remin: float,
+               limit_parnums: np.ndarray,  # integers
+               stat_cb: Callable,
+               fit_cb: Callable,
+               report_progress: Callable,
+               get_par_name: Callable,
+               do_parallel: bool,
+               numcores: int
+               ) -> EstReturn:
+    """Estimate errors using the projection method."""
 
     # Number of parameters to be searched on (*not* number of thawed
     # parameters, just number we are searching on)
@@ -427,31 +692,20 @@ def projection(pars, parmins, parmaxes, parhardmins, parhardmaxes, sigma, eps,
     # upon exiting the while loop, constructing a new tuple to return.
     # SMD 03/17/2009
 
-    proj_func = _est_funcs.projection
-
-    def func(i, singleparnum, lock=None):
-        try:
-            singlebounds = proj_func(pars, parmins, parmaxes,
-                                     parhardmins, parhardmaxes,
-                                     sigma, eps, tol, maxiters,
-                                     remin, [singleparnum], stat_cb,
-                                     fit_cb)
-        except EstNewMin as emin:
-            # catch the EstNewMin exception and attach the modified
-            # parameter values to the exception obj.  These modified
-            # parvals determine the new lower statistic.
-            raise EstNewMin(pars) from emin
-
-        if lock is not None:
-            lock.acquire()
-
-        report_progress(singleparnum, singlebounds[0], singlebounds[1])
-
-        if lock is not None:
-            lock.release()
-
-        return (singlebounds[0][0], singlebounds[1][0], singlebounds[2][0],
-                singlebounds[3], None)
+    estfunc = ProjFunc(stat_cb=stat_cb,
+                       fit_cb=fit_cb,
+                       pars=pars,
+                       parmins=parmins,
+                       parmaxes=parmaxes,
+                       parhardmins=parhardmins,
+                       parhardmaxes=parhardmaxes,
+                       sigma=sigma,
+                       eps=eps,
+                       tol=tol,
+                       maxiters=maxiters,
+                       remin=remin,
+                       report_progress=report_progress
+                       )
 
     if numsearched < 2 or not multi or numcores < 2:
         do_parallel = False
@@ -462,7 +716,7 @@ def projection(pars, parmins, parmaxes, parhardmins, parhardmaxes, sigma, eps,
         eflags = np.zeros(numsearched, dtype=int)
         nfits = 0
         for i, pnum in enumerate(limit_parnums):
-            singlebounds = func(i, pnum)
+            singlebounds = estfunc(i, pnum)
             lower_limits[i] = singlebounds[0]
             upper_limits[i] = singlebounds[1]
             eflags[i] = singlebounds[2]
@@ -470,7 +724,7 @@ def projection(pars, parmins, parmaxes, parhardmins, parhardmaxes, sigma, eps,
 
         return (lower_limits, upper_limits, eflags, nfits, None)
 
-    return parallel_est(func, limit_parnums, pars, numcores)
+    return parallel_est(estfunc, limit_parnums, pars, numcores)
 
 #################################confidence###################################
 
@@ -479,7 +733,14 @@ class ConfArgs:
     """The class ConfArgs is responsible for the arguments to the fit
     call back function."""
 
-    def __init__(self, xpars, smin, smax, hmin, hmax, target_stat):
+    def __init__(self,
+                 xpars: ArrayType,
+                 smin: ArrayType,
+                 smax: ArrayType,
+                 hmin: ArrayType,
+                 hmax: ArrayType,
+                 target_stat: SupportsFloat
+                 ) -> None:
         self.ith_par = 0
         self.xpars = np.array(xpars, copy=True)
         self.slimit = (np.array(smin, copy=True),
@@ -488,11 +749,12 @@ class ConfArgs:
                        np.array(hmax, copy=True))
         self.target_stat = target_stat
 
-    def __call__(self):
+    def __call__(self
+                 ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, SupportsFloat]:
         return (self.ith_par, self.xpars, self.slimit, self.hlimit,
                 self.target_stat)
 
-    def __str__(self):
+    def __str__(self) -> str:
         a2s = np.array2string
         msg = ''
         msg += '# smin = ' + a2s(self.slimit[0], precision=6) + '\n'
@@ -505,66 +767,82 @@ class ConfArgs:
         msg += '# while searching for the `lower/upper` confidence level, respectively.\n#'
         return msg
 
-    def get_par(self):
+    def get_par(self) -> SupportsFloat:
         """return the current (worked on) par"""
         return self.xpars[self.ith_par]
 
-    def get_hlimit(self, dir):
+    def get_hlimit(self, dir: int) -> SupportsFloat:
         """ return the current (worked on) hard limit"""
         return self.hlimit[dir][self.ith_par]
 
-    def get_slimit(self, dir):
+    def get_slimit(self, dir: int) -> SupportsFloat:
         """ return the current (worked on) soft limit"""
         return self.slimit[dir][self.ith_par]
 
 
 class ConfBlog:
 
-    def __init__(self, blogger, prefix, verbose, lock, debug=False):
+    def __init__(self, blogger, prefix, verbose, lock) -> None:
         self.blogger = blogger
         self.prefix = prefix
         self.verbose = verbose
         self.lock = lock
-        self.debug = debug
+
+
+class Limit:
+    """Represent a limit.
+
+    This should not be used directly: use `LowerLimit` or `UpperLimit`
+    instead.
+
+    """
+
+    def __init__(self, limit: SupportsFloat) -> None:
+        self.limit = limit
+
+
+class LowerLimit(Limit):
+    "A lower limit"
+
+    def __str__(self) -> str:
+        return f'LowerLimit: limit={self.limit:e}'
+
+    def is_beyond_limit(self, x) -> bool:
+        return x < self.limit
+
+
+class UpperLimit(Limit):
+    "An upper limit"
+
+    def __str__(self) -> str:
+        return f'UpperLimit: limit={self.limit:e}'
+
+    def is_beyond_limit(self, x: SupportsFloat) -> bool:
+        # The float calls are for typing checks.
+        return float(x) > float(self.limit)
 
 
 class ConfBracket:
-
     """The class ConfBracket is responsible for bracketing the root within
     the interval (a,b) where f(a)*f(b) < 0.0"""
 
     neg_pos = (-1, 1)
 
-    # Is there any benefit to making these local to ConfBracket?
-    class Limit:
-
-        def __init__(self, limit):
-            self.limit = limit
-
-    class LowerLimit(Limit):
-
-        def __str__(self):
-            return f'LowerLimit: limit={self.limit:e}'
-
-        def is_beyond_limit(self, x):
-            return x < self.limit
-
-    class UpperLimit(Limit):
-
-        def __str__(self):
-            return f'UpperLimit: limit={self.limit:e}'
-
-        def is_beyond_limit(self, x):
-            return x > self.limit
-
-    def __init__(self, myargs, trial_points):
+    def __init__(self, myargs, trial_points) -> None:
         self.myargs = myargs
         self.trial_points = trial_points
-        self.fcn = None
+        self.fcn: Callable | None = None
 
     # TODO: rename the dir and iter arguments
-    def __call__(self, dir, iter, step_size, open_interval, maxiters, tol,
-                 bloginfo):
+    def __call__(self,
+                 dir: int,
+                 iter,
+                 step_size,
+                 open_interval,
+                 maxiters,
+                 tol,
+                 bloginfo: ConfBlog
+                 ) -> ConfRootNone:
 
         #
         # Either 1) a root has been found (ConfRootZero), 2) an interval
@@ -572,21 +850,27 @@ class ConfBracket:
         # possible chance for a root (ConfRootNone), ie by trying points
         # upto/beyond the hard limit and no chance for a root has been found.
         #
-        find = trace_fcn(self.find, bloginfo)
-        return find(dir, iter, step_size, open_interval, maxiters, tol,
-                    bloginfo)
+        return self.find(dir, iter, step_size, open_interval,
+                         maxiters, tol, bloginfo)
 
     # TODO: rename the dir and iter arguments
     # TODO: the iter argument gets over-ridden below, so do we need it? (and rename it)
-    def find(self, dir, iter, step_size, open_interval, maxiters, tol,
-             bloginfo, base=2.0):
+    def find(self,
+             dir: int,
+             iter,
+             step_size,
+             open_interval,
+             maxiters, tol,
+             bloginfo: ConfBlog,
+             base=2.0
+             ) -> ConfRootNone:
 
         assert self.fcn is not None, 'callback func has not been set'
 
-        hlimit = [ConfBracket.LowerLimit(self.myargs.get_hlimit(dir)),
-                  ConfBracket.UpperLimit(self.myargs.get_hlimit(dir))]
-        slimit = [ConfBracket.LowerLimit(self.myargs.get_slimit(dir)),
-                  ConfBracket.UpperLimit(self.myargs.get_slimit(dir))]
+        hlimit = [LowerLimit(self.myargs.get_hlimit(dir)),
+                  UpperLimit(self.myargs.get_hlimit(dir))]
+        slimit = [LowerLimit(self.myargs.get_slimit(dir)),
+                  UpperLimit(self.myargs.get_slimit(dir))]
 
         xxx = self.trial_points[0]
         fff = self.trial_points[1]
@@ -672,10 +956,11 @@ class ConfBracket:
 
 
 class ConfRootNone:
-
     """The base class for the root of the confidence interval"""
 
-    def __init__(self, root=None):
+    def __init__(self,
+                 root: SupportsFloat | None = None
+                 ) -> None:
         """If self.root == None, then
         1) points up to the hard limits were tried and it was not possible
         to bracketed the solution.
@@ -683,25 +968,34 @@ class ConfRootNone:
         was found to be **less** then the initial minimum"""
         self.root = root
 
-    def __call__(self, tol, bloginfo):
+    def __call__(self,
+                 tol,
+                 bloginfo: ConfBlog
+                 ) -> SupportsFloat | None:
         return self.root
 
-    def __str__(self):
+    def __str__(self) -> str:
         return 'No possible root exist'
 
 
 class ConfRootBracket(ConfRootNone):
-
     """The class contains the bracket where the confidence root has
     been bracketed, ie where f(a)*f(b) < 0"""
 
-    def __init__(self, fcn, trial_points, open_interval):
-        ConfRootNone.__init__(self, None)
+    def __init__(self,
+                 fcn,
+                 trial_points,
+                 open_interval
+                 ) -> None:
+        super().__init__(root=None)
         self.fcn = fcn
         self.trial_points = trial_points
         self.open_interval = open_interval
 
-    def __call__(self, tol, bloginfo):
+    def __call__(self,
+                 tol,
+                 bloginfo: ConfBlog
+                 ) -> SupportsFloat | tuple[SupportsFloat, SupportsFloat] | None:
 
         def warn_user_about_open_interval(listval):
 
@@ -728,9 +1022,8 @@ class ConfRootBracket(ConfRootNone):
             self.root = None
             return None
 
-        myzeroin = trace_fcn(zeroin, bloginfo)
-        answer = myzeroin(self.fcn, xxx[-2], xxx[-1], fa=fff[-2],
-                          fb=fff[-1], maxfev=32, tol=tol)
+        answer = zeroin(self.fcn, xxx[-2], xxx[-1], fa=fff[-2],
+                        fb=fff[-1], maxfev=32, tol=tol)
         if abs(answer[0][1]) > tol:
             xafa = answer[1][0]
             xa = xafa[0]
@@ -750,7 +1043,7 @@ class ConfRootBracket(ConfRootNone):
         self.root = answer[0][0]
         return self.root
 
-    def __str__(self):
+    def __str__(self) -> str:
         msg = 'root is within the interval ( f(%e)=%e, f(%e)=%e )' \
             % (self.trial_points[0][-2], self.trial_points[1][-2],
                self.trial_points[0][-1], self.trial_points[1][-1], )
@@ -758,16 +1051,15 @@ class ConfRootBracket(ConfRootNone):
 
 
 class ConfRootZero(ConfRootNone):
-
     """The class with the root/zero of the confidence interval"""
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f'root = {self.root:e}'
 
 
 class ConfStep:
 
-    def __init__(self, xtrial, ftrial):
+    def __init__(self, xtrial, ftrial) -> None:
         self.xtrial = xtrial
         self.ftrial = ftrial
 
@@ -796,7 +1088,7 @@ class ConfStep:
 
         return [x, fval]
 
-    def is_same_dir(self, dir, current_pos, proposed_pos):
+    def is_same_dir(self, dir, current_pos, proposed_pos) -> bool:
         delta = proposed_pos - current_pos
         return np.sign(delta) == ConfBracket.neg_pos[dir]
 
@@ -816,8 +1108,7 @@ class ConfStep:
             return self.covar(dir, iter, step_size, base)
 
         try:
-            Halley = trace_fcn(self.Halley, bloginfo)
-            [xroot, froot] = Halley(coeffs, xroot, tol=1.0e-3)
+            [xroot, froot] = self.Halley(coeffs, xroot, tol=1.0e-3)
         except ZeroDivisionError:
             xroot = None
 
@@ -850,143 +1141,290 @@ class ConfStep:
         return self.covar(dir, iter, step_size, base)
 
 
-def trace_fcn(fcn, bloginfo):
-
-    if not bloginfo.debug:
-        return fcn
-
-    def echo(*args, **kwargs):
-        '''compact but more details then debugger'''
-        name = fcn.__name__
-        msg = '%s%s(%s)' % (bloginfo.prefix, name, ", ".join(
-            list(map(repr, chain(args, list(kwargs.values()))))))
-        bloginfo.blogger.info(msg)
-        return fcn(*args, **kwargs)
-
-    def debugger(*args, **kwargs):
-        msg = '%s%s( ' % (bloginfo.prefix, fcn.__name__)
-        if len(args) > 1:
-            msg += str(args[0])
-        for arg in args[1:]:
-            msg = '%s, %s' % (msg, arg)
-        for key in kwargs.keys():
-            value = kwargs[key]
-            msg = '%s, %s=%s' % (msg, key, value)
-        val = fcn(*args, **kwargs)
-        msg += ' )  %s ' % val
-        bloginfo.blogger.info(msg)
-        return val
-
-    return debugger
+# Local routines for confidence.
+#
+def c_get_prefix(index: int,
+                 name: str,
+                 minus_plus: Sequence[str]
+                 ) -> list[str]:
+    '''To print the prefix/indent when verbose is on'''
+    blank = 3 * index * ' '
+    return [f"{blank}{name} {mtext}:" for mtext in minus_plus]
 
 
-def confidence(pars, parmins, parmaxes, parhardmins, parhardmaxes, sigma, eps,
-               tol, maxiters, remin, verbose, limit_parnums, stat_cb,
-               fit_cb, report_progress, get_par_name, do_parallel, numcores,
-               open_interval):
+def c_get_delta_root(arg, dir, par_at_min):
 
-    def get_prefix(index, name, minus_plus):
-        '''To print the prefix/indent when verbose is on'''
-        blank = 3 * index * ' '
-        return [f"{blank}{name} {mtext}:" for mtext in minus_plus]
+    my_neg_pos = ConfBracket.neg_pos[dir]
 
-    def get_delta_root(arg, dir, par_at_min):
-
-        my_neg_pos = ConfBracket.neg_pos[dir]
-
-        if is_iterable(arg):
-            # return map( lambda x: my_neg_pos * abs( x - par_at_min ), arg )
-            return arg
-
-        if arg is not None:
-            arg -= par_at_min
-            return my_neg_pos * abs(arg)
-
+    if isinstance(arg, Iterable):
+        # return map( lambda x: my_neg_pos * abs( x - par_at_min ), arg )
         return arg
 
-    def get_step_size(error_scales, upper_scales, index, par):
+    if arg is not None:
+        arg -= par_at_min
+        return my_neg_pos * abs(arg)
 
-        if 0 != error_scales[index]:
-            # if covar error is NaN then set it to fraction of the par value.
-            ith_covar_err = 0.0625 * abs(par)
+    return arg
+
+
+def c_get_step_size(error_scales,
+                    upper_scales,
+                    index: int,
+                    par: SupportsFloat
+                    ) -> float:
+
+    if 0 != error_scales[index]:
+        # if covar error is NaN then set it to fraction of the par value.
+        ith_covar_err = 0.0625 * abs(par)
+    else:
+        ith_covar_err = abs(upper_scales[index])
+    if 0.0 == ith_covar_err:
+        # just in case covar and/or par is 0
+        ith_covar_err = 1.0e-6
+
+    return ith_covar_err
+
+
+def c_monitor_func(fcn: Callable[..., T],
+                   history: Sequence[list]
+                   ) -> Callable[..., T]:
+    """Store input/output values from calling the function."""
+
+    def myfunc(x, *args):
+        fval = fcn(x, *args)
+        history[0].append(x)
+        history[1].append(fval)
+        return fval
+
+    return myfunc
+
+
+def c_print_status(myblog,
+                   verbose,
+                   prefix: str,
+                   answer,
+                   lock: SupportsLock | None
+                   ) -> None:
+
+    if lock is not None:
+        lock.acquire()
+
+    if 0 == verbose:
+        p = prefix.lstrip()
+    else:
+        p = prefix
+
+    msg = f"{p}\t"
+
+    if isinstance(answer, Iterable):
+        msg += list_to_open_interval(answer)
+    elif answer is None:
+        msg += '-----'
+    else:
+        msg += f"{answer:g}"
+    myblog(msg)
+
+    if lock is not None:
+        lock.release()
+
+
+def c_translated_fit_cb(fcn: Callable[..., T],
+                        myargs: ConfArgs
+                        ) -> Callable[..., T]:
+    """Work in the translated coordinate.
+
+    Hence the 'errors/confidence' are the zeros/roots in the
+    translated coordinate system.
+
+    """
+
+    def translated_fit_cb_wrapper(x, *args):
+        hlimit = myargs.hlimit
+        slimit = myargs.slimit
+        hmin = hlimit[0]
+        hmax = hlimit[1]
+        xpars = myargs.xpars
+        ith_par = myargs.ith_par
+        # The parameter must be within the hard limits
+        if x < hmin[ith_par] or x > hmax[ith_par]:
+            raise OutOfBoundErr
+
+        smin = slimit[0]
+        smax = slimit[1]
+        orig_ith_xpar = xpars[ith_par]
+        xpars[ith_par] = x
+        translated_stat = fcn(
+            xpars, smin, smax, ith_par) - myargs.target_stat
+        xpars[ith_par] = orig_ith_xpar
+        return translated_stat
+
+    return translated_fit_cb_wrapper
+
+
+def c_verbose_fitcb(fcn: Callable[..., T],
+                    bloginfo: ConfBlog
+                    ) -> Callable[..., T]:
+    if 0 == bloginfo.verbose:
+        return fcn
+
+    def verbose_fcn(x, *args):
+        fval = fcn(x, *args)
+        msg = f"{bloginfo.prefix} f( {x:e} ) ="
+        if fval is None:
+            msg = f"{msg} None"
         else:
-            ith_covar_err = abs(upper_scales[index])
-        if 0.0 == ith_covar_err:
-            # just in case covar and/or par is 0
-            ith_covar_err = 1.0e-6
+            msg = f"{msg} {fval:e}"
+        bloginfo.blogger.info(msg)
+        return fval
 
-        return ith_covar_err
+    return verbose_fcn
 
-    def monitor_func(fcn, history):
-        def myfunc(x, *args):
-            fval = fcn(x, *args)
-            history[0].append(x)
-            history[1].append(fval)
-            return fval
 
-        return myfunc
+# Use a class purely to make it easy to separate the setup arguments
+# from those needed to call the per-parameter routine while still
+# allowing multiprocessing to work with non-fork methods.
+#
+# As it's not clear what all the types of the values should be
+# this is not written as a dataclass.
+#
+class ConfFunc:
+    """Evaluate an individual parameter with the confidence routine."""
 
-    def print_status(myblog, verbose, prefix, answer, lock):
+    def __init__(self,
+                 *,
+                 fit_cb,
+                 myargs: ConfArgs,
+                 pars: np.ndarray,
+                 maxiters: int,
+                 eps: float,
+                 error_scales,
+                 upper_scales,
+                 sherpablog,
+                 verbose: bool,
+                 delta_stat,
+                 get_par_name: Callable,
+                 open_interval
+                 ) -> None:
 
-        if lock is not None:
-            lock.acquire()
+        self.fit_cb = fit_cb
+        self.myargs = myargs
+        self.pars = pars
+        self.maxiters = maxiters
+        self.eps = eps
+        self.error_scales = error_scales
+        self.upper_scales = upper_scales
+        self.sherpablog = sherpablog
+        self.verbose = verbose
+        self.delta_stat = delta_stat
+        self.get_par_name = get_par_name
+        self.open_interval = open_interval
 
-        if 0 == verbose:
-            msg = '%s\t' % prefix.lstrip()
-        else:
-            msg = '%s\t' % prefix
-
-        if is_iterable(answer):
-            msg += list_to_open_interval(answer)
-        elif answer is None:
-            msg += '-----'
-        else:
-            msg += '%g' % answer
-        myblog(msg)
-
-        if lock is not None:
-            lock.release()
-
+    # Matches LocalEstFunc
     #
-    # Work in the translated coordinate. Hence the 'errors/confidence'
-    # are the zeros/roots in the translated coordinate system.
-    #
-    def translated_fit_cb(fcn, myargs):
-        def translated_fit_cb_wrapper(x, *args):
-            hlimit = myargs.hlimit
-            slimit = myargs.slimit
-            hmin = hlimit[0]
-            hmax = hlimit[1]
-            xpars = myargs.xpars
-            ith_par = myargs.ith_par
-            # The parameter must be within the hard limits
-            if x < hmin[ith_par] or x > hmax[ith_par]:
-                raise OutOfBoundErr
+    def __call__(self,
+                 counter: int,
+                 singleparnum: int,
+                 lock: SupportsLock | None = None
+                 ) -> tuple[SupportsFloat, SupportsFloat, int, int, None]:
+        """Evaluate the confidence for a single parameter."""
 
-            smin = slimit[0]
-            smax = slimit[1]
-            orig_ith_xpar = xpars[ith_par]
-            xpars[ith_par] = x
-            translated_stat = fcn(
-                xpars, smin, smax, ith_par) - myargs.target_stat
-            xpars[ith_par] = orig_ith_xpar
-            return translated_stat
-        return translated_fit_cb_wrapper
+        counter_cb = FuncCounter(self.fit_cb)
 
-    def verbose_fitcb(fcn, bloginfo):
-        if 0 == bloginfo.verbose:
-            return fcn
+        # These are the bounds to be returned by this method
+        #
+        conf_int = [[], []]
+        error_flags = []
 
-        def verbose_fcn(x, *args):
-            fval = fcn(x, *args)
-            msg = '%s f( %e ) =' % (bloginfo.prefix, x)
-            if fval is None:
-                msg = '%s None' % msg
-            else:
-                msg = '%s %e' % (msg, fval)
-            bloginfo.blogger.info(msg)
-            return fval
-        return verbose_fcn
+        # If the user has requested a specific parameter to be
+        # calculated then 'ith_par' represents the index of the
+        # free parameter to deal with.
+        #
+        self.myargs.ith_par = singleparnum
+
+        fitcb = c_translated_fit_cb(counter_cb, self.myargs)
+
+        par_name = self.get_par_name(self.myargs.ith_par)
+
+        ith_covar_err = c_get_step_size(self.error_scales,
+                                        self.upper_scales,
+                                        counter,
+                                        self.pars[self.myargs.ith_par])
+
+        trial_points = [[], []]
+        fitcb = c_monitor_func(fitcb, trial_points)
+
+        bracket = ConfBracket(self.myargs, trial_points)
+
+        # the parameter name is set, may as well get the prefix
+        prefix = c_get_prefix(counter, par_name, ['-', '+'])
+
+        myfitcb = [c_verbose_fitcb(fitcb,
+                                   ConfBlog(self.sherpablog,
+                                            prefix[0], self.verbose,
+                                            lock)),
+                   c_verbose_fitcb(fitcb,
+                                   ConfBlog(self.sherpablog,
+                                            prefix[1], self.verbose,
+                                            lock))]
+
+        for dirn in range(2):
+
+            # trial_points stores the history of the points for the
+            # parameter which has been evaluated in order to locate
+            # the root. Note the first point is 'given' since the info
+            # of the minimum is crucial to the search.
+            #
+            bracket.trial_points[0].append(self.pars[self.myargs.ith_par])
+            bracket.trial_points[1].append(- self.delta_stat)
+
+            myblog = ConfBlog(self.sherpablog, prefix[dirn],
+                              self.verbose, lock)
+
+            # have to set the callback func otherwise disaster.
+            bracket.fcn = myfitcb[dirn]
+            root = bracket(dirn, iter, ith_covar_err,
+                           self.open_interval, self.maxiters,
+                           self.eps, myblog)
+
+            myzero = root(self.eps, myblog)
+
+            delta_zero = c_get_delta_root(myzero, dirn,
+                                          self.pars[self.myargs.ith_par])
+
+            conf_int[dirn].append(delta_zero)
+
+            status_prefix = c_get_prefix(counter, par_name, ['lower bound',
+                                                             'upper bound'])
+            c_print_status(myblog.blogger.info, self.verbose,
+                           status_prefix[dirn], delta_zero, lock)
+
+        # This should really set the error flag appropriately.
+        error_flags.append(est_success)
+
+        return (conf_int[0][0], conf_int[1][0], error_flags[0],
+                counter_cb.nfev, None)
+
+
+def confidence(pars: np.ndarray,
+               parmins: np.ndarray,
+               parmaxes: np.ndarray,
+               parhardmins: np.ndarray,
+               parhardmaxes: np.ndarray,
+               sigma: float,
+               eps: float,
+               tol: float,
+               maxiters: int,
+               remin: float,
+               verbose: bool,      # different to covariance/projection
+               limit_parnums: np.ndarray,  # integers
+               stat_cb: Callable,
+               fit_cb: Callable,
+               report_progress: Callable,
+               get_par_name: Callable,
+               do_parallel: bool,
+               numcores: int,
+               open_interval
+               ) -> EstReturn:
 
     sherpablog = logging.getLogger('sherpa')  # where to print progress report
 
@@ -1012,8 +1450,6 @@ def confidence(pars, parmins, parmaxes, parhardmins, parhardmaxes, sigma, eps,
     except:
         error_scales = np.full(len(pars), est_hardminmax)
 
-    debug = False                                 # for internal use only
-
     myargs = ConfArgs(pars, parmins, parmaxes, parhardmins, parhardmaxes,
                       target_stat)
 
@@ -1026,90 +1462,21 @@ def confidence(pars, parmins, parmaxes, parhardmins, parhardmaxes, sigma, eps,
         msg += '%s' % myargs
         sherpablog.info(msg)
 
-    # TODO: this dictionary is used to store a value, but the value is
-    # never used. Do we need it?
-    store = {}
-
-    def func(counter, singleparnum, lock=None):
-
-        counter_cb = FuncCounter(fit_cb)
-
-        #
-        # These are the bounds to be returned by this method
-        #
-        conf_int = [[], []]
-        error_flags = []
-
-        #
-        # If the user has requested a specific parameter to be
-        # calculated then 'ith_par' represents the index of the
-        # free parameter to deal with.
-        #
-        myargs.ith_par = singleparnum
-
-        fitcb = translated_fit_cb(counter_cb, myargs)
-
-        par_name = get_par_name(myargs.ith_par)
-
-        ith_covar_err = get_step_size(error_scales, upper_scales, counter,
-                                      pars[myargs.ith_par])
-
-        trial_points = [[], []]
-        fitcb = monitor_func(fitcb, trial_points)
-
-        bracket = ConfBracket(myargs, trial_points)
-
-        # the parameter name is set, may as well get the prefix
-        prefix = get_prefix(counter, par_name, ['-', '+'])
-
-        myfitcb = [verbose_fitcb(fitcb,
-                                 ConfBlog(sherpablog, prefix[0], verbose, lock)),
-                   verbose_fitcb(fitcb,
-                                 ConfBlog(sherpablog, prefix[1], verbose, lock))]
-
-        for dirn in range(2):
-
-            #
-            # trial_points stores the history of the points for the
-            # parameter which has been evaluated in order to locate
-            # the root. Note the first point is 'given' since the info
-            # of the minimum is crucial to the search.
-            #
-            bracket.trial_points[0].append(pars[myargs.ith_par])
-            bracket.trial_points[1].append(- delta_stat)
-
-            myblog = ConfBlog(sherpablog, prefix[dirn], verbose, lock,
-                              debug)
-
-            # have to set the callback func otherwise disaster.
-            bracket.fcn = myfitcb[dirn]
-            root = bracket(dirn, iter, ith_covar_err, open_interval, maxiters,
-                           eps, myblog)
-
-            myzero = root(eps, myblog)
-
-            delta_zero = get_delta_root(myzero, dirn, pars[myargs.ith_par])
-
-            conf_int[dirn].append(delta_zero)
-
-            status_prefix = get_prefix(counter, par_name, ['lower bound',
-                                                           'upper bound'])
-            print_status(myblog.blogger.info, verbose, status_prefix[dirn],
-                         delta_zero, lock)
-
-        # This should really set the error flag appropriately.
-        error_flags.append(est_success)
-
-        #
-        # include the minimum point to separate the -/+ interval
-        #
-        store[par_name] = trial_points
-
-        return (conf_int[0][0], conf_int[1][0], error_flags[0],
-                counter_cb.nfev, None)
-
     if len(limit_parnums) < 2 or not multi or numcores < 2:
         do_parallel = False
+
+    estfunc = ConfFunc(fit_cb=fit_cb,
+                       myargs=myargs,
+                       pars=pars,
+                       maxiters=maxiters,
+                       eps=eps,
+                       error_scales=error_scales,
+                       upper_scales=upper_scales,
+                       sherpablog=sherpablog,
+                       verbose=verbose,
+                       delta_stat=delta_stat,
+                       get_par_name=get_par_name,
+                       open_interval=open_interval)
 
     if not do_parallel:
         lower_limits = []
@@ -1117,8 +1484,10 @@ def confidence(pars, parmins, parmaxes, parhardmins, parhardmaxes, sigma, eps,
         eflags = []
         nfits = 0
         for i, lpar in enumerate(limit_parnums):
-            lower_limit, upper_limit, flags, nfit, extra = func(
-                i, lpar)
+            lower_limit, upper_limit, flags, nfit, extra = estfunc(
+                counter=i,
+                singleparnum=lpar)
+
             lower_limits.append(lower_limit)
             upper_limits.append(upper_limit)
             eflags.append(flags)
@@ -1126,12 +1495,62 @@ def confidence(pars, parmins, parmaxes, parhardmins, parhardmaxes, sigma, eps,
 
         return (lower_limits, upper_limits, eflags, nfits, None)
 
-    return parallel_est(func, limit_parnums, pars, numcores)
+    return parallel_est(estfunc, limit_parnums, pars, numcores)
 
 #################################confidence###################################
 
 
-def parallel_est(estfunc, limit_parnums, pars, numcores=ncpus):
+class LocalEstFunc(Protocol):
+    """Process a single parameter."""
+
+    def __call__(self,
+                 counter: int,
+                 singleparnum: int,
+                 lock: SupportsLock | None = None
+                 ) -> tuple[SupportsFloat, SupportsFloat, int, int, None]:
+        ...
+
+
+def parallel_worker(estfunc: LocalEstFunc,
+                    pars: np.ndarray,
+                    out_q: SupportsQueue,
+                    err_q: SupportsQueue,
+                    lock: SupportsLock,
+                    parids: np.ndarray,
+                    parnums: np.ndarray
+                    ) -> None:
+    """Estimate errors for a set of parameters.
+
+    The return value is sent back via the out_q parameter.
+
+    """
+
+    results = []
+    for parid, singleparnum in zip(parids, parnums):
+        try:
+            result = estfunc(parid, singleparnum, lock)
+            results.append((parid, result))
+        except EstNewMin:
+            # catch the EstNewMin exception and include the exception
+            # class and the modified parameter values to the error queue.
+            # These modified parvals determine the new lower statistic.
+            # The exception class will be re-raised with the
+            # parameter values attached.  C++ Python exceptions are not
+            # picklable for use in the queue.
+            err_q.put(EstNewMin(pars))
+            return
+        except Exception as e:
+            err_q.put(e)
+            return
+
+    out_q.put(results)
+
+
+def parallel_est(estfunc: LocalEstFunc,
+                 limit_parnums: np.ndarray,  # integers
+                 pars: np.ndarray,
+                 numcores: int = ncpus
+                 ) -> EstReturn:
     """Run a function on a sequence of inputs in parallel.
 
     A specialized version of sherpa.utils.parallel.parallel_map.
@@ -1152,9 +1571,14 @@ def parallel_est(estfunc, limit_parnums, pars, numcores=ncpus):
 
     Returns
     -------
-    ans : array
+    ans : tuple
 
     """
+
+    # Help the type checkers, as this should not be called when
+    # multiprocessing (hence context) is not available.
+    #
+    assert context is not None
 
     # See sherpa.utils.parallel for a discussion of how multiprocessing is
     # being used to run code in parallel.
@@ -1177,37 +1601,22 @@ def parallel_est(estfunc, limit_parnums, pars, numcores=ncpus):
         numcores = size
 
     # group limit_parnums into numcores-worth of chunks
-    limit_parnums = np.array_split(limit_parnums, numcores)
-    parids = np.array_split(parids, numcores)
+    limit_chunk = np.array_split(limit_parnums, numcores)
+    parids_chunk = np.array_split(parids, numcores)
 
-    def worker(parids, parnums):
-        results = []
-        for parid, singleparnum in zip(parids, parnums):
-            try:
-                result = estfunc(parid, singleparnum, lock)
-                results.append((parid, result))
-            except EstNewMin:
-                # catch the EstNewMin exception and include the exception
-                # class and the modified parameter values to the error queue.
-                # These modified parvals determine the new lower statistic.
-                # The exception class will be re-raised with the
-                # parameter values attached.  C++ Python exceptions are not
-                # picklable for use in the queue.
-                err_q.put(EstNewMin(pars))
-                return
-            except Exception as e:
-                err_q.put(e)
-                return
-
-        out_q.put(results)
-
-    tasks = [context.Process(target=worker, args=(parid, parnum))
-             for parid, parnum in zip(parids, limit_parnums)]
+    tasks = [context.Process(target=parallel_worker,
+                             args=(estfunc, pars, out_q, err_q, lock,
+                                   parid, parnum))
+             for parid, parnum in zip(parids_chunk, limit_chunk)]
 
     return run_tasks(tasks, out_q, err_q, size)
 
 
-def run_tasks(tasks, out_q, err_q, size):
+def run_tasks(tasks: Sequence[SupportsProcess],
+              out_q: SupportsQueue,
+              err_q: SupportsQueue,
+              size: int
+              ) -> EstReturn:
     """Run the processes, exiting early if necessary, and return the results.
 
     A specialized version of sherpa.utils.parallel.run_tasks (note the

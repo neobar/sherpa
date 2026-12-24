@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2008, 2016, 2020 - 2022, 2024
+#  Copyright (C) 2008, 2016, 2020-2022, 2024-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -23,8 +23,6 @@
    The resp_init routine has been removed.
 
 """
-
-from typing import Optional
 
 import numpy as np
 
@@ -57,7 +55,7 @@ def reshape_2d_arrays(x0, x1):
 
 def get_xspec_position(y: np.ndarray,
                        x: np.ndarray,
-                       xhi: Optional[np.ndarray] = None
+                       xhi: np.ndarray | None = None
                        ) -> ValueAndRange:
     """Estimate a position for an XSPEC model."""
 
@@ -387,7 +385,7 @@ def _flux(data, lo, hi, src, eflux=False, srcflux=False):
     #
     if dim == 1:
         mask = filter_bins((lo,), (hi,), (axislist[0],))
-        assert mask is not None
+        assert mask is not None, f"No mask has been found with limits {lo} {hi}"
 
         # no bin found
         if np.all(~mask):
@@ -522,7 +520,7 @@ def calc_energy_flux(data, src, lo=None, hi=None):
 
     Returns
     -------
-    flux
+    flux : number
        The flux or flux density of the source model. For X-Spec
        models the flux units will be erg/cm^2/s and the flux
        density is either erg/cm^2/s/keV or erg/cm^2/s/Angstrom,
@@ -530,10 +528,7 @@ def calc_energy_flux(data, src, lo=None, hi=None):
 
     See Also
     --------
-    calc_data_sum : Sum up the data values over a pass band.
-    calc_model_sum : Sum up the fitted model over a pass band.
-    calc_source_sum : Sum up the source model over a pass band.
-    calc_photon_flux : Integrate the source model over a pass band.
+    calc_data_sum, calc_model_sum, calc_source_sum, calc_photon_flux
 
     Notes
     -----
@@ -594,7 +589,7 @@ def calc_photon_flux(data, src, lo=None, hi=None):
 
     Returns
     -------
-    flux
+    flux : number
        The flux or flux density of the source model. For X-Spec
        models the flux units will be photon/cm^2/s and the flux
        density is either photon/cm^2/s/keV or
@@ -602,10 +597,7 @@ def calc_photon_flux(data, src, lo=None, hi=None):
 
     See Also
     --------
-    calc_data_sum : Sum up the data values over a pass band.
-    calc_model_sum : Sum up the fitted model over a pass band.
-    calc_energy_flux : Integrate the source model over a pass band.
-    calc_source_sum : Sum up the source model over a pass band.
+    calc_data_sum, calc_model_sum, calc_energy_flux, calc_source_sum
 
     Notes
     -----
@@ -892,46 +884,84 @@ def calc_model_sum2d(data, model, reg=None):
     return _counts2d(data, reg, data.eval_model_to_fit, model)
 
 
-def eqwidth(data, model, combo, lo=None, hi=None):
+# Adding types does not help at the moment, e.g. somehting like
+#   data: Data, model: Model, combo: ArithmeticModel
+#
+def eqwidth(data, model, combo, lo=None, hi=None) -> float:
+    """Calculate the equilavent width of combo.
 
-    lo, hi = bounds_check(lo, hi)
+    The equivalent width (EW) is calculated following `George & Fabian
+    (1991)
+    <https://ui.adsabs.harvard.edu/abs/1991MNRAS.249..352G/abstract>`_
+    as "(combo - model) / src". As combo is assumed to be the
+    continuum model (model) combined with the source model,
+    e.g. "model + line", then this is equivalent to "line / model".
+    This means that emission lines have a positive EW and absorption
+    lines a negative EW.
 
-    my = None
-    cy = None
-    xlo = None
-    xhi = None
-    num = None
-    eqw = 0.0
+    Parameters
+    ----------
+    data
+       The data object used to define the grid on which the model is
+       evaluated.
+    model
+       The continuum model (this may contain multiple components).
+    combo
+       The continuum plus line (absorption or emission) model.
+    lo : optional
+       The lower limit for the calculation. The default value of
+       ``None`` means that the lower range of the data set is used.
+    hi : optional
+       The upper limit for the calculation. The default value of
+       ``None`` means that the lower range of the data set is used.
+
+    """
+
+    loval, hival = bounds_check(lo, hi)
+
+    # This relies on only DataPHA having get_response and _get_indep
+    # attributes.
+    #
+    # Unfortunately this can not be done with data.eval_model_to_fit
+    # for the DataPHA case since
+    # - that would include the response, which is not wanted here
+    # - calculating the independent axis grid would still need to
+    #   call _get_indep.
+    #
     if hasattr(data, 'get_response'):
         xlo, xhi = data._get_indep(filter=False)
         my = model(xlo, xhi)
         cy = combo(xlo, xhi)
-        num = len(xlo)
     else:
+        # TODO: should this error out as the bin widths are not really
+        # well defined?
         my = data.eval_model_to_fit(model)
         cy = data.eval_model_to_fit(combo)
         xlo = data.get_indep(filter=True)[0]
-        num = len(xlo)
+        xhi = None
 
     # TODO: should this follow _flux and handle the case when
     #       we have xlo, xhi differently?
     #
-    mask = filter_bins((lo,), (hi,), (xlo,))
+    mask = filter_bins((loval,), (hival,), (xlo,))
     if mask is not None:
         my = my[mask]
         cy = cy[mask]
         xlo = xlo[mask]
-        num = len(xlo)
+        if xhi is not None:
+            xhi = xhi[mask]
 
-    for ebin, val in enumerate(xlo):
-        if ebin < (num - 1):
-            eave = np.abs(xlo[ebin + 1] - xlo[ebin])
-        else:
-            eave = np.abs(xlo[ebin - 1] - xlo[ebin])
-        if my[ebin] != 0.0:
-            eqw += eave * (cy[ebin] - my[ebin]) / my[ebin]
+    # Calculate the bin widths.
+    #
+    if xhi is not None:
+        widths = np.abs(xhi - xlo)
+    else:
+        # For the last bin duplicate the previous value.
+        widths = np.abs(xlo[1:] - xlo[:-1])
+        widths = np.append(widths, widths[-1])
 
-    return eqw
+    valid = my != 0
+    return np.sum(widths[valid] * (cy[valid] - my[valid]) / my[valid])
 
 
 def calc_kcorr(data, model, z, obslo, obshi, restlo=None, resthi=None):
@@ -994,20 +1024,20 @@ def calc_kcorr(data, model, z, obslo, obshi, restlo=None, resthi=None):
     ----------
 
     .. [1] "The K correction", Hogg, D.W., et al.
-           http://arxiv.org/abs/astro-ph/0210394
+           https://arxiv.org/abs/astro-ph/0210394
 
     .. [2] Appendix B of Jones et al. 1998, ApJ, vol 495,
            p. 100-114.
-           http://adsabs.harvard.edu/abs/1998ApJ...495..100J
+           https://adsabs.harvard.edu/abs/1998ApJ...495..100J
 
     .. [3] "K and evolutionary corrections from UV to IR",
            Poggianti, B.M., A&AS, 1997, vol 122, p. 399-407.
-           http://adsabs.harvard.edu/abs/1997A%26AS..122..399P
+           https://adsabs.harvard.edu/abs/1997A%26AS..122..399P
 
     .. [4] "Galactic evolution and cosmology - Probing the
            cosmological deceleration parameter", Yoshii, Y. &
            Takahara, F., ApJ, 1988, vol 326, p. 1-18.
-           http://adsabs.harvard.edu/abs/1988ApJ...326....1Y
+           https://adsabs.harvard.edu/abs/1988ApJ...326....1Y
 
     """
 
@@ -1029,14 +1059,15 @@ def calc_kcorr(data, model, z, obslo, obshi, restlo=None, resthi=None):
 
     if hasattr(data, 'get_response'):
         arf, rmf = data.get_response()
-        elo = data.bin_lo
-        ehi = data.bin_hi
-        if arf is not None:
-            elo = arf.energ_lo
-            ehi = arf.energ_hi
-        elif rmf is not None:
+        # Pick the energy grid from the RMF is set, otherwise the ARF.
+        if rmf is not None:
             elo = rmf.energ_lo
             ehi = rmf.energ_hi
+        elif arf is not None:
+            elo = arf.energ_lo
+            ehi = arf.energ_hi
+        else:
+            raise DataErr('norsp', data.name)
     else:
         elo, ehi = data.get_indep()
 

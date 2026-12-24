@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2016, 2018, 2020 - 2024
+#  Copyright (C) 2016, 2018, 2020-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -24,26 +24,32 @@
 from io import StringIO
 import logging
 import os
+import platform
 import re
 import sys
 
-import numpy
+import numpy as np
 
 import pytest
 
 from sherpa.astro.data import DataPHA
 from sherpa.astro.instrument import create_arf, create_delta_rmf
 from sherpa.astro import io
+import sherpa.astro.models
+import sherpa.astro.plot
 from sherpa.astro.ui.utils import Session as AstroSession
 from sherpa.data import Data1D, Data1DInt, Data2D, Data2DInt
 from sherpa.instrument import ConvolutionKernel
 from sherpa.io import get_ascii_data
 from sherpa.models import ArithmeticModel, Const1D
 import sherpa.models.basic
+import sherpa.plot
 from sherpa.ui.utils import Session
 from sherpa.utils.err import ArgumentErr, ArgumentTypeErr, DataErr, \
     IdentifierErr, IOErr, ModelErr, PlotErr, SessionErr
 from sherpa.utils.logging import SherpaVerbosity
+from sherpa.utils.parallel import multi
+from sherpa.utils.random import poisson_noise
 from sherpa.utils.testing import requires_data, requires_fits, requires_group
 
 
@@ -66,7 +72,7 @@ def skip_if_no_io(request):
 
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("as_string", [True, False])
 def test_model_identifiers_set_globally(session, as_string):
     """Check we create a global symbol for the models.
@@ -167,7 +173,7 @@ def test_astro_model_identifiers_set_globally():
     s.clean()
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_does_clean_remove_model_identifiers(session):
     """Check whether clean() will remove model identifiers.
 
@@ -264,8 +270,8 @@ def clc_filter(caplog, msg, astro=False, pos=-1):
 @requires_group
 def test_zero_division_calc_stat(caplog):
     ui = AstroSession()
-    x = numpy.arange(100)
-    y = numpy.zeros(100)
+    x = np.arange(100)
+    y = np.zeros(100)
     ui.load_arrays(1, x, y, DataPHA)
 
     assert len(caplog.record_tuples) == 0
@@ -286,16 +292,16 @@ def test_zero_division_calc_stat(caplog):
     # Then, since calc_stat_info only logs something and doesn't return anything, we use
     # a white box approach to get the result from _get_stat_info.
     ui.calc_stat_info()
-    assert ui._get_stat_info()[0].rstat is numpy.nan
+    assert ui._get_stat_info()[0].rstat is np.nan
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_iter_method_name_default(session):
     s = session()
     assert s.get_iter_method_name() == "none"
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("opt", ["none", "sigmarej"])
 def test_set_iter_method_valid(session, opt):
     s = session()
@@ -303,7 +309,7 @@ def test_set_iter_method_valid(session, opt):
     assert s.get_iter_method_name() == opt
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_set_iter_method_unknown_string(session):
     s = session()
     with pytest.raises(TypeError,
@@ -311,7 +317,7 @@ def test_set_iter_method_unknown_string(session):
         s.set_iter_method("not a method")
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_set_iter_method_not_a_string(session):
     s = session()
     with pytest.raises(ArgumentTypeErr,
@@ -319,13 +325,13 @@ def test_set_iter_method_not_a_string(session):
         s.set_iter_method(23)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_iter_method_opt_default(session):
     s = session()
     assert s.get_iter_method_opt() == {}
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_iter_method_opt_sigmarej(session):
     s = session()
     s.set_iter_method("sigmarej")
@@ -335,14 +341,14 @@ def test_get_iter_method_opt_sigmarej(session):
     assert keys == set(["grow", "lrej", "hrej", "maxiters"])
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_iter_method_opt_sigmarej_lrej(session):
     s = session()
     s.set_iter_method("sigmarej")
     assert s.get_iter_method_opt("lrej") == pytest.approx(3)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("opt,key", [("none", "lrej"), ("sigmarej", "fast")])
 def test_get_iter_method_opt_unknown(session, opt, key):
     s = session()
@@ -352,7 +358,7 @@ def test_get_iter_method_opt_unknown(session, opt, key):
         s.get_iter_method_opt(key)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_set_iter_method_opt_sigmarej_lrej(session):
     s = session()
     s.set_iter_method("sigmarej")
@@ -360,7 +366,7 @@ def test_set_iter_method_opt_sigmarej_lrej(session):
     assert s.get_iter_method_opt("lrej") == pytest.approx(5)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("setting", ['chisqr', 'compmodel', 'compsource', 'data',
                                      "model_component", "source_component",
                                      'delchi', 'fit', 'kernel', 'model',
@@ -374,7 +380,7 @@ def test_id_checks_session(session, setting):
         s.load_arrays(setting, [1, 2], [1, 2])
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("setting", ['cdf', 'energy', 'lr', 'photon', 'pdf', 'scatter', 'trace'])
 def test_id_checks_session_unexpected(session, setting):
     """These identifiers are allowed. Should they be?"""
@@ -408,7 +414,7 @@ def test_id_checks_astro_session(session, success, setting):
             s.load_arrays(setting, [1, 2], [1, 2])
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("plottype", ["source_component", "compsource",
                                       "model_component", "compmodel"])
 def test_plot_component(session, plottype):
@@ -434,7 +440,7 @@ def test_plot_component(session, plottype):
     s.plot(plottype, mdl)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("plottype", ["source_component", "compsource",
                                       "model_component", "compmodel"])
 def test_plot_component_fails(session, plottype):
@@ -479,7 +485,7 @@ def test_astro_plot_bkgxxx(label):
     data = DataPHA("data", [1, 2, 3], [5, 2, 3])
     bkg = DataPHA("bkg", [1, 2, 3], [2, 1, 2])
 
-    egrid = numpy.asarray([0.1, 0.2, 0.3, 0.4])
+    egrid = np.asarray([0.1, 0.2, 0.3, 0.4])
     arf = create_arf(egrid[:-1], egrid[1:])
 
     s.set_data(data)
@@ -511,7 +517,7 @@ def test_astro_plot_bkg_xxx(label):
     data = DataPHA("data", [1, 2, 3], [5, 2, 3])
     bkg = DataPHA("bkg", [1, 2, 3], [2, 1, 2])
 
-    egrid = numpy.asarray([0.1, 0.2, 0.3, 0.4])
+    egrid = np.asarray([0.1, 0.2, 0.3, 0.4])
     arf = create_arf(egrid[:-1], egrid[1:])
 
     s.set_data(data)
@@ -813,56 +819,55 @@ def test_show_data_datapha_no_bkg_no_response():
     s.show_data(outfile=out)
 
     toks = out.getvalue().split("\n")
-    assert toks[0] == "Data Set: 1"
-    assert toks[1] == "Filter: 1,4-5 Channel"
-    assert toks[2] == "Noticed Channels: 1,4-5"
-    assert toks[3] == "name           = "
-    assert toks[4] == "channel        = Int64[5]"
-    assert toks[5] == "counts         = Int64[5]"
-    assert toks[6] == "staterror      = None"
-    assert toks[7] == "syserror       = None"
-    assert toks[8] == "bin_lo         = None"
-    assert toks[9] == "bin_hi         = None"
-    assert toks[10] == "grouping       = None"
-    assert toks[11] == "quality        = None"
-    assert toks[12] == "exposure       = 100.0"
-    assert toks[13] == "backscal       = None"
-    assert toks[14] == "areascal       = None"
-    assert toks[15] == "grouped        = False"
-    assert toks[16] == "subtracted     = False"
-    assert toks[17] == "units          = channel"
-    assert toks[18] == "rate           = True"
-    assert toks[19] == "plot_fac       = 0"
-    assert toks[20] == "response_ids   = []"
-    assert toks[21] == "background_ids = []"
-    assert toks[22] == ""
-    assert toks[23] == "Data Set: 2"
-    assert toks[24] == "Filter: 1-5 Channel"
-    assert toks[25] == "Noticed Channels: 1-5"
-    assert toks[26] == "name           = "
-    assert toks[27] == "channel        = Int64[5]"
-    assert toks[28] == "counts         = Int64[5]"
-    assert toks[29] == "staterror      = None"
-    assert toks[30] == "syserror       = None"
-    assert toks[31] == "bin_lo         = None"
-    assert toks[32] == "bin_hi         = None"
-    assert toks[33] == "grouping       = None"
-    assert toks[34] == "quality        = None"
-    assert toks[35] == "exposure       = 200.0"
-    assert toks[36] == "backscal       = None"
-    assert toks[37] == "areascal       = None"
-    assert toks[38] == "grouped        = False"
-    assert toks[39] == "subtracted     = False"
-    assert toks[40] == "units          = channel"
-    assert toks[41] == "rate           = True"
-    assert toks[42] == "plot_fac       = 0"
-    assert toks[43] == "response_ids   = []"
-    assert toks[44] == "background_ids = []"
-    assert toks[45] == ""
-    assert toks[46] == ""
-    assert toks[47] == ""
+    def check(expected):
+        assert toks.pop(0) == expected
 
-    assert len(toks) == 48
+    check("Data Set: 1")
+    check("Filter: 1,4-5 Channel")
+    check("Noticed Channels: 1,4-5")
+    check("name           = ")
+    check("channel        = Int64[5]")
+    check("counts         = Int64[5]")
+    check("staterror      = None")
+    check("syserror       = None")
+    check("grouping       = None")
+    check("quality        = None")
+    check("exposure       = 100.0")
+    check("backscal       = None")
+    check("areascal       = None")
+    check("grouped        = False")
+    check("subtracted     = False")
+    check("units          = channel")
+    check("rate           = True")
+    check("plot_fac       = 0")
+    check("response_ids   = []")
+    check("background_ids = []")
+    check("")
+    check("Data Set: 2")
+    check("Filter: 1-5 Channel")
+    check("Noticed Channels: 1-5")
+    check("name           = ")
+    check("channel        = Int64[5]")
+    check("counts         = Int64[5]")
+    check("staterror      = None")
+    check("syserror       = None")
+    check("grouping       = None")
+    check("quality        = None")
+    check("exposure       = 200.0")
+    check("backscal       = None")
+    check("areascal       = None")
+    check("grouped        = False")
+    check("subtracted     = False")
+    check("units          = channel")
+    check("rate           = True")
+    check("plot_fac       = 0")
+    check("response_ids   = []")
+    check("background_ids = []")
+    check("")
+    check("")
+    check("")
+
+    assert len(toks) == 0
 
 
 def test_show_data_datapha_bkg_no_response():
@@ -870,8 +875,8 @@ def test_show_data_datapha_bkg_no_response():
 
     s = AstroSession()
 
-    chans = numpy.arange(1, 6, dtype=int)
-    counts = numpy.asarray([10, 20, 15, 12, 10], dtype=int)
+    chans = np.arange(1, 6, dtype=int)
+    counts = np.asarray([10, 20, 15, 12, 10], dtype=int)
     data = DataPHA("src", chans, counts)
     bkg1 = DataPHA("down", chans, counts)
     bkg2 = DataPHA("up", chans, counts)
@@ -891,80 +896,78 @@ def test_show_data_datapha_bkg_no_response():
     s.show_data(outfile=out)
 
     toks = out.getvalue().split("\n")
-    assert toks[0] == "Data Set: 1"
-    assert toks[1] == "Filter: 1-5 Channel"
-    assert toks[2] == "Bkg Scale 1: 1"  # TODO: what are these meant to be?
-    assert toks[3] == "Bkg Scale 2: 2"  # TODO: what are these meant to be?
-    assert toks[4] == "Noticed Channels: 1-5"
-    assert toks[5] == "name           = src"
-    assert toks[6] == "channel        = Int64[5]"
-    assert toks[7] == "counts         = Int64[5]"
-    assert toks[8] == "staterror      = None"
-    assert toks[9] == "syserror       = None"
-    assert toks[10] == "bin_lo         = None"
-    assert toks[11] == "bin_hi         = None"
-    assert toks[12] == "grouping       = None"
-    assert toks[13] == "quality        = None"
-    assert toks[14] == "exposure       = 400.0"
-    assert toks[15] == "backscal       = None"
-    assert toks[16] == "areascal       = None"
-    assert toks[17] == "grouped        = False"
-    assert toks[18] == "subtracted     = False"
-    assert toks[19] == "units          = channel"
-    assert toks[20] == "rate           = True"
-    assert toks[21] == "plot_fac       = 0"
-    assert toks[22] == "response_ids   = []"
-    assert toks[23] == "background_ids = [1, 2]"
-    assert toks[24] == ""
-    assert toks[25] == "Background Data Set: 1:1"
-    assert toks[26] == "Filter: 1,4-5 Channel"
-    assert toks[27] == "Noticed Channels: 1,4-5"
-    assert toks[28] == "name           = down"
-    assert toks[29] == "channel        = Int64[5]"
-    assert toks[30] == "counts         = Int64[5]"
-    assert toks[31] == "staterror      = None"
-    assert toks[32] == "syserror       = None"
-    assert toks[33] == "bin_lo         = None"
-    assert toks[34] == "bin_hi         = None"
-    assert toks[35] == "grouping       = None"
-    assert toks[36] == "quality        = None"
-    assert toks[37] == "exposure       = 200.0"
-    assert toks[38] == "backscal       = None"
-    assert toks[39] == "areascal       = None"
-    assert toks[40] == "grouped        = False"
-    assert toks[41] == "subtracted     = False"
-    assert toks[42] == "units          = channel"
-    assert toks[43] == "rate           = True"
-    assert toks[44] == "plot_fac       = 0"
-    assert toks[45] == "response_ids   = []"
-    assert toks[46] == "background_ids = []"
-    assert toks[47] == ""
-    assert toks[48] == "Background Data Set: 1:2"
-    assert toks[49] == "Filter: 1-5 Channel"
-    assert toks[50] == "Noticed Channels: 1-5"
-    assert toks[51] == "name           = up"
-    assert toks[52] == "channel        = Int64[5]"
-    assert toks[53] == "counts         = Int64[5]"
-    assert toks[54] == "staterror      = None"
-    assert toks[55] == "syserror       = None"
-    assert toks[56] == "bin_lo         = None"
-    assert toks[57] == "bin_hi         = None"
-    assert toks[58] == "grouping       = None"
-    assert toks[59] == "quality        = None"
-    assert toks[60] == "exposure       = 100.0"
-    assert toks[61] == "backscal       = None"
-    assert toks[62] == "areascal       = None"
-    assert toks[63] == "grouped        = False"
-    assert toks[64] == "subtracted     = False"
-    assert toks[65] == "units          = channel"
-    assert toks[66] == "rate           = True"
-    assert toks[67] == "plot_fac       = 0"
-    assert toks[68] == "response_ids   = []"
-    assert toks[69] == "background_ids = []"
-    assert toks[70] == ""
-    assert toks[71] == ""
-    assert toks[72] == ""
-    assert len(toks) == 73
+    def check(expected):
+        assert toks.pop(0) == expected
+
+    check("Data Set: 1")
+    check("Filter: 1-5 Channel")
+    check("Bkg Scale 1: 1")  # TODO: what are these meant to be?
+    check("Bkg Scale 2: 2")  # TODO: what are these meant to be?
+    check("Noticed Channels: 1-5")
+    check("name           = src")
+    check("channel        = Int64[5]")
+    check("counts         = Int64[5]")
+    check("staterror      = None")
+    check("syserror       = None")
+    check("grouping       = None")
+    check("quality        = None")
+    check("exposure       = 400.0")
+    check("backscal       = None")
+    check("areascal       = None")
+    check("grouped        = False")
+    check("subtracted     = False")
+    check("units          = channel")
+    check("rate           = True")
+    check("plot_fac       = 0")
+    check("response_ids   = []")
+    check("background_ids = [1, 2]")
+    check("")
+    check("Background Data Set: 1:1")
+    check("Filter: 1,4-5 Channel")
+    check("Noticed Channels: 1,4-5")
+    check("name           = down")
+    check("channel        = Int64[5]")
+    check("counts         = Int64[5]")
+    check("staterror      = None")
+    check("syserror       = None")
+    check("grouping       = None")
+    check("quality        = None")
+    check("exposure       = 200.0")
+    check("backscal       = None")
+    check("areascal       = None")
+    check("grouped        = False")
+    check("subtracted     = False")
+    check("units          = channel")
+    check("rate           = True")
+    check("plot_fac       = 0")
+    check("response_ids   = []")
+    check("background_ids = []")
+    check("")
+    check("Background Data Set: 1:2")
+    check("Filter: 1-5 Channel")
+    check("Noticed Channels: 1-5")
+    check("name           = up")
+    check("channel        = Int64[5]")
+    check("counts         = Int64[5]")
+    check("staterror      = None")
+    check("syserror       = None")
+    check("grouping       = None")
+    check("quality        = None")
+    check("exposure       = 100.0")
+    check("backscal       = None")
+    check("areascal       = None")
+    check("grouped        = False")
+    check("subtracted     = False")
+    check("units          = channel")
+    check("rate           = True")
+    check("plot_fac       = 0")
+    check("response_ids   = []")
+    check("background_ids = []")
+    check("")
+    check("")
+    check("")
+
+    assert len(toks) == 0
 
 
 def test_show_bkg_datapha_no_response():
@@ -972,8 +975,8 @@ def test_show_bkg_datapha_no_response():
 
     s = AstroSession()
 
-    chans = numpy.arange(1, 6, dtype=int)
-    counts = numpy.asarray([10, 20, 15, 12, 10], dtype=int)
+    chans = np.arange(1, 6, dtype=int)
+    counts = np.asarray([10, 20, 15, 12, 10], dtype=int)
     data = DataPHA("src", chans, counts)
     bkg = DataPHA("down", chans, counts)
 
@@ -990,33 +993,34 @@ def test_show_bkg_datapha_no_response():
     s.show_bkg(outfile=out)
 
     toks = out.getvalue().split("\n")
-    assert toks[0] == "Background Data Set: 1:1"
-    assert toks[1] == "Filter: 1,4-5 Channel"
-    assert toks[2] == "Noticed Channels: 1,4-5"
-    assert toks[3] == "name           = down"
-    assert toks[4] == "channel        = Int64[5]"
-    assert toks[5] == "counts         = Int64[5]"
-    assert toks[6] == "staterror      = None"
-    assert toks[7] == "syserror       = None"
-    assert toks[8] == "bin_lo         = None"
-    assert toks[9] == "bin_hi         = None"
-    assert toks[10] == "grouping       = None"
-    assert toks[11] == "quality        = None"
-    assert toks[12] == "exposure       = 200.0"
-    assert toks[13] == "backscal       = None"
-    assert toks[14] == "areascal       = None"
-    assert toks[15] == "grouped        = False"
-    assert toks[16] == "subtracted     = False"
-    assert toks[17] == "units          = channel"
-    assert toks[18] == "rate           = True"
-    assert toks[19] == "plot_fac       = 0"
-    assert toks[20] == "response_ids   = []"
-    assert toks[21] == "background_ids = []"
-    assert toks[22] == ""
-    assert toks[23] == ""
-    assert toks[24] == ""
+    def check(expected):
+        assert toks.pop(0) == expected
 
-    assert len(toks) == 25
+    check("Background Data Set: 1:1")
+    check("Filter: 1,4-5 Channel")
+    check("Noticed Channels: 1,4-5")
+    check("name           = down")
+    check("channel        = Int64[5]")
+    check("counts         = Int64[5]")
+    check("staterror      = None")
+    check("syserror       = None")
+    check("grouping       = None")
+    check("quality        = None")
+    check("exposure       = 200.0")
+    check("backscal       = None")
+    check("areascal       = None")
+    check("grouped        = False")
+    check("subtracted     = False")
+    check("units          = channel")
+    check("rate           = True")
+    check("plot_fac       = 0")
+    check("response_ids   = []")
+    check("background_ids = []")
+    check("")
+    check("")
+    check("")
+
+    assert len(toks) == 0
 
 
 def test_show_data_datapha_bkg():
@@ -1024,14 +1028,14 @@ def test_show_data_datapha_bkg():
 
     s = AstroSession()
 
-    chans = numpy.arange(1, 6, dtype=int)
-    counts = numpy.asarray([10, 20, 15, 12, 10], dtype=int)
+    chans = np.arange(1, 6, dtype=int)
+    counts = np.asarray([10, 20, 15, 12, 10], dtype=int)
     data = DataPHA("src", chans, counts)
     bkg = DataPHA("bkg", chans, counts)
 
     # Pick a variety of bin edges. Just pick a RMF-only example.
     #
-    edges = numpy.asarray([0.1, 0.2, 0.4, 0.7, 1.0, 1.5])
+    edges = np.asarray([0.1, 0.2, 0.4, 0.7, 1.0, 1.5])
     src_rmf = create_delta_rmf(edges[:-1], edges[1:], name="srmf",
                                e_min=edges[:-1], e_max=edges[1:])
     bkg_rmf = create_delta_rmf(edges[:-1], edges[1:], name="brmf",
@@ -1050,85 +1054,84 @@ def test_show_data_datapha_bkg():
     s.show_data(outfile=out)
 
     toks = out.getvalue().split("\n")
-    assert toks[0] == "Data Set: 1"
-    assert toks[1] == "Filter: 0.1000-1.5000 Energy (keV)"
-    assert toks[2] == "Bkg Scale: 2"
-    assert toks[3] == "Noticed Channels: 1-5"
-    assert toks[4] == "name           = src"
-    assert toks[5] == "channel        = Int64[5]"
-    assert toks[6] == "counts         = Int64[5]"
-    assert toks[7] == "staterror      = None"
-    assert toks[8] == "syserror       = None"
-    assert toks[9] == "bin_lo         = None"
-    assert toks[10] == "bin_hi         = None"
-    assert toks[11] == "grouping       = None"
-    assert toks[12] == "quality        = None"
-    assert toks[13] == "exposure       = 400.0"
-    assert toks[14] == "backscal       = None"
-    assert toks[15] == "areascal       = None"
-    assert toks[16] == "grouped        = False"
-    assert toks[17] == "subtracted     = False"
-    assert toks[18] == "units          = energy"
-    assert toks[19] == "rate           = True"
-    assert toks[20] == "plot_fac       = 0"
-    assert toks[21] == "response_ids   = [1]"
-    assert toks[22] == "background_ids = [1]"
-    assert toks[23] == ""
-    assert toks[24] == "RMF Data Set: 1:1"
-    assert toks[25] == "name     = srmf"
-    assert toks[26] == "energ_lo = Float64[5]"
-    assert toks[27] == "energ_hi = Float64[5]"
-    assert toks[28] == "n_grp    = Int16[5]"
-    assert toks[29] == "f_chan   = Int16[5]"
-    assert toks[30] == "n_chan   = Int16[5]"
-    assert toks[31] == "matrix   = Float32[5]"
-    assert toks[32] == "e_min    = Float64[5]"
-    assert toks[33] == "e_max    = Float64[5]"
-    assert toks[34] == "detchans = 5"
-    assert toks[35] == "offset   = 1"
-    assert toks[36] == "ethresh  = None"
-    assert toks[37] == ""
-    assert toks[38] == "Background Data Set: 1:1"
-    assert toks[39] == "Filter: 0.1000-1.5000 Energy (keV)"
-    assert toks[40] == "Noticed Channels: 1-5"
-    assert toks[41] == "name           = bkg"
-    assert toks[42] == "channel        = Int64[5]"
-    assert toks[43] == "counts         = Int64[5]"
-    assert toks[44] == "staterror      = None"
-    assert toks[45] == "syserror       = None"
-    assert toks[46] == "bin_lo         = None"
-    assert toks[47] == "bin_hi         = None"
-    assert toks[48] == "grouping       = None"
-    assert toks[49] == "quality        = None"
-    assert toks[50] == "exposure       = 200.0"
-    assert toks[51] == "backscal       = None"
-    assert toks[52] == "areascal       = None"
-    assert toks[53] == "grouped        = False"
-    assert toks[54] == "subtracted     = False"
-    assert toks[55] == "units          = energy"
-    assert toks[56] == "rate           = True"
-    assert toks[57] == "plot_fac       = 0"
-    assert toks[58] == "response_ids   = [1]"
-    assert toks[59] == "background_ids = []"
-    assert toks[60] == ""
-    assert toks[61] == "Background RMF Data Set: 1:1"
-    assert toks[62] == "name     = brmf"
-    assert toks[63] == "energ_lo = Float64[5]"
-    assert toks[64] == "energ_hi = Float64[5]"
-    assert toks[65] == "n_grp    = Int16[5]"
-    assert toks[66] == "f_chan   = Int16[5]"
-    assert toks[67] == "n_chan   = Int16[5]"
-    assert toks[68] == "matrix   = Float32[5]"
-    assert toks[69] == "e_min    = Float64[5]"
-    assert toks[70] == "e_max    = Float64[5]"
-    assert toks[71] == "detchans = 5"
-    assert toks[72] == "offset   = 1"
-    assert toks[73] == "ethresh  = None"
-    assert toks[74] == ""
-    assert toks[75] == ""
-    assert toks[76] == ""
+    def check(expected):
+        assert toks.pop(0) == expected
 
-    assert len(toks) == 77
+    check("Data Set: 1")
+    check("Filter: 0.1000-1.5000 Energy (keV)")
+    check("Bkg Scale: 2")
+    check("Noticed Channels: 1-5")
+    check("name           = src")
+    check("channel        = Int64[5]")
+    check("counts         = Int64[5]")
+    check("staterror      = None")
+    check("syserror       = None")
+    check("grouping       = None")
+    check("quality        = None")
+    check("exposure       = 400.0")
+    check("backscal       = None")
+    check("areascal       = None")
+    check("grouped        = False")
+    check("subtracted     = False")
+    check("units          = energy")
+    check("rate           = True")
+    check("plot_fac       = 0")
+    check("response_ids   = [1]")
+    check("background_ids = [1]")
+    check("")
+    check("RMF Data Set: 1:1")
+    check("name     = srmf")
+    check("energ_lo = Float64[5]")
+    check("energ_hi = Float64[5]")
+    check("n_grp    = Int16[5]")
+    check("f_chan   = Int16[5]")
+    check("n_chan   = Int16[5]")
+    check("matrix   = Float32[5]")
+    check("e_min    = Float64[5]")
+    check("e_max    = Float64[5]")
+    check("detchans = 5")
+    check("offset   = 1")
+    check("ethresh  = None")
+    check("")
+    check("Background Data Set: 1:1")
+    check("Filter: 0.1000-1.5000 Energy (keV)")
+    check("Noticed Channels: 1-5")
+    check("name           = bkg")
+    check("channel        = Int64[5]")
+    check("counts         = Int64[5]")
+    check("staterror      = None")
+    check("syserror       = None")
+    check("grouping       = None")
+    check("quality        = None")
+    check("exposure       = 200.0")
+    check("backscal       = None")
+    check("areascal       = None")
+    check("grouped        = False")
+    check("subtracted     = False")
+    check("units          = energy")
+    check("rate           = True")
+    check("plot_fac       = 0")
+    check("response_ids   = [1]")
+    check("background_ids = []")
+    check("")
+    check("Background RMF Data Set: 1:1")
+    check("name     = brmf")
+    check("energ_lo = Float64[5]")
+    check("energ_hi = Float64[5]")
+    check("n_grp    = Int16[5]")
+    check("f_chan   = Int16[5]")
+    check("n_chan   = Int16[5]")
+    check("matrix   = Float32[5]")
+    check("e_min    = Float64[5]")
+    check("e_max    = Float64[5]")
+    check("detchans = 5")
+    check("offset   = 1")
+    check("ethresh  = None")
+    check("")
+    check("")
+    check("")
+
+    assert len(toks) == 0
 
 
 def test_show_bkg_source_output():
@@ -1138,8 +1141,8 @@ def test_show_bkg_source_output():
     s._add_model_types(sherpa.models.basic)
     s._add_model_types(sherpa.astro.models)
 
-    chans = numpy.arange(1, 6, dtype=int)
-    counts = numpy.asarray([10, 20, 15, 12, 10], dtype=int)
+    chans = np.arange(1, 6, dtype=int)
+    counts = np.asarray([10, 20, 15, 12, 10], dtype=int)
     data = DataPHA("src", chans, counts)
     bkg = DataPHA("bkg", chans, counts)
 
@@ -1148,7 +1151,7 @@ def test_show_bkg_source_output():
 
     # Pick a variety of bin edges. Just pick a RMF-only example.
     #
-    edges = numpy.asarray([0.1, 0.2, 0.4, 0.7, 1.0, 1.5])
+    edges = np.asarray([0.1, 0.2, 0.4, 0.7, 1.0, 1.5])
     src_rmf = create_delta_rmf(edges[:-1], edges[1:], name="srmf",
                                e_min=edges[:-1], e_max=edges[1:])
     bkg_rmf = create_delta_rmf(edges[:-1], edges[1:], name="brmf",
@@ -1232,7 +1235,7 @@ def test_show_bkg_source_output():
     assert len(toks) == 10
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("idval", [None, "foo"])
 def test_show_filter(idval, session):
     """Is show_filter doing anything sensible?"""
@@ -1257,7 +1260,7 @@ def test_show_filter(idval, session):
     assert len(toks) == 5
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("idval", [None, 1])
 @pytest.mark.parametrize("label", ["source", "model"])
 def test_show_model(idval, label, session):
@@ -1300,7 +1303,7 @@ def test_show_model(idval, label, session):
     assert len(toks) == 8
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_show_method(session):
     """Is show_method doing anything sensible?"""
 
@@ -1330,7 +1333,7 @@ def test_show_method(session):
     assert len(toks) == 12
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_show_stat(session):
     """Is show_stat doing anything sensible?"""
 
@@ -1353,7 +1356,7 @@ def test_show_stat(session):
     assert toks[2] == ""
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_show_fit(session):
     """Cover a number of internal routines to check show_fit works."""
 
@@ -1405,10 +1408,23 @@ def test_show_fit(session):
     assert toks[11] == "Statistic: LeastSq"
     assert toks[12] == "Least Squared Statistic."
     assert toks[13] == ""
-    assert toks[14] == "    The least-square statistic is equivalent to a chi-square"
-    assert toks[15] == "    statistic where the error on each point - sigma(i) - is 1."
+
+    # Python 3.13 has changed the way that leading spaces are handled in docstrings
+    msg1 = "The least-square statistic is equivalent to a chi-square"
+    msg2 = "statistic where the error on each point - sigma(i) - is 1."
+    if sys.version_info >= (3, 13, 0):
+        assert toks[14] == msg1
+        assert toks[15] == msg2
+    else:
+        assert toks[14] == f"    {msg1}"
+        assert toks[15] == f"    {msg2}"
+
     assert toks[16] == ""
-    assert toks[17] == "    "
+    if sys.version_info >= (3, 13, 0):
+        assert toks[17] == ""
+    else:
+        assert toks[17] == "    "
+
     assert toks[18] == ""
     assert toks[19] == "Fit:Dataset               = 2"
     assert toks[20] == "Method                = neldermead"
@@ -1427,7 +1443,7 @@ def test_show_fit(session):
     assert len(toks) == 32
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("label", ["proj", "unc"])
 def test_get_int_xxx_recalc_false(session, label):
     """Check we call the recalc=False path, even with no data loaded."""
@@ -1444,7 +1460,7 @@ def test_get_int_xxx_recalc_false(session, label):
     assert plotobj.x is None
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("label", ["proj", "unc"])
 def test_get_reg_xxx_recalc_false(session, label):
     """Check we call the recalc=False path, even with no data loaded."""
@@ -1492,7 +1508,7 @@ def setup_template_model(session, make_data_path, interp="default"):
 
 
 @requires_data
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("label", ["model", "source"])
 def test_get_xxx_component_plot_with_templates_recalc_true(session, label, make_data_path, skip_if_no_io):
     """What is the intended behavior for template models?
@@ -1520,7 +1536,7 @@ def test_get_xxx_component_plot_with_templates_recalc_true(session, label, make_
 
 
 @requires_data
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("label", ["model", "source"])
 def test_get_xxx_component_plot_with_templates_recalc_true_no_interp(session, label, make_data_path, skip_if_no_io):
     """What is the intended behavior for template models?
@@ -1545,7 +1561,7 @@ def test_get_xxx_component_plot_with_templates_recalc_true_no_interp(session, la
 
 
 @requires_data
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("label", ["model", "source"])
 def test_get_xxx_component_plot_with_templates_recalc_false(session, label, make_data_path, skip_if_no_io):
     """What is the intended behavior for template models?
@@ -1590,7 +1606,7 @@ def test_get_xxx_component_plot_with_templates_recalc_false(session, label, make
 
 
 @requires_data
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("label", ["model", "source"])
 def test_get_xxx_component_plot_with_templates_recalc_false_no_interp(session, label, make_data_path, skip_if_no_io):
     """What is the intended behavior for template models?
@@ -1636,7 +1652,7 @@ def test_get_xxx_component_plot_with_templates_recalc_false_no_interp(session, l
 
 
 @requires_data
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("label", ["model", "source"])
 def test_get_xxx_component_plot_with_templates_data1d(session, label, make_data_path, skip_if_no_io):
     """What is the intended behavior for template models?  Data1D
@@ -1676,11 +1692,11 @@ def test_get_xxx_component_plot_with_templates_data1d(session, label, make_data_
     # not check the actual values.
     #
     assert mplot.y == pytest.approx(cplot.y * ynorm)
-    assert numpy.all(mplot.y > 0)
+    assert np.all(mplot.y > 0)
 
 
 @requires_data
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("label", ["model", "source"])
 def test_get_xxx_component_plot_with_templates_data1d_no_interp(session, label, make_data_path, skip_if_no_io):
     """What is the intended behavior for template models?  Data1D, no interpolator
@@ -1724,11 +1740,11 @@ def test_get_xxx_component_plot_with_templates_data1d_no_interp(session, label, 
     # not check the actual values.
     #
     assert mplot.y == pytest.approx(cplot.y * ynorm)
-    assert numpy.all(mplot.y > 0)
+    assert np.all(mplot.y > 0)
 
 
 @requires_data
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("label", ["model", "source"])
 def test_get_xxx_component_plot_with_templates_data1dint(session, label, make_data_path):
     """What is the intended behavior for template models?  Data1DInt"""
@@ -1738,7 +1754,7 @@ def test_get_xxx_component_plot_with_templates_data1dint(session, label, make_da
     # The actual data isn't too relevant, but pick similar x range
     # to load_template_with_interpolation-bb_data.dat
     #
-    edges = numpy.arange(1, 3, 0.1) * 1e14
+    edges = np.arange(1, 3, 0.1) * 1e14
     s.load_arrays(1, edges[:-1], edges[1:], edges[1:] * 0, Data1DInt)
 
     bbtemp, ynorm = setup_template_model(s, make_data_path)
@@ -1765,11 +1781,11 @@ def test_get_xxx_component_plot_with_templates_data1dint(session, label, make_da
     # not check the actual values.
     #
     assert mplot.y == pytest.approx(cplot.y * ynorm)
-    assert numpy.all(mplot.y > 0)
+    assert np.all(mplot.y > 0)
 
 
 @requires_data
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("label", ["model", "source"])
 def test_get_xxx_component_plot_with_templates_data1dint_no_interp(session, label, make_data_path):
     """What is the intended behavior for template models?  Data1DInt, no interpolator"""
@@ -1779,7 +1795,7 @@ def test_get_xxx_component_plot_with_templates_data1dint_no_interp(session, labe
     # The actual data isn't too relevant, but pick similar x range
     # to load_template_with_interpolation-bb_data.dat
     #
-    edges = numpy.arange(1, 3, 0.1) * 1e14
+    edges = np.arange(1, 3, 0.1) * 1e14
     s.load_arrays(1, edges[:-1], edges[1:], edges[1:] * 0, Data1DInt)
 
     bbtemp, ynorm = setup_template_model(s, make_data_path, interp=None)
@@ -1808,9 +1824,13 @@ def test_get_xxx_component_plot_with_templates_data1dint_no_interp(session, labe
         assert len(mplot.y) == 19
         assert len(cplot.y) == 100
 
-        assert mplot.y[0] == pytest.approx(cplot.y[0] * ynorm)
-        assert numpy.all(mplot.y > 0)
-        assert numpy.all(cplot.y > 0)
+        bin_width = np.diff(edges)
+        expected_bin_0 = cplot.y[0] * ynorm
+        # The model is integrated over several bins, but the result is close
+        # to the value of the first bin.
+        assert mplot.y[0] / bin_width[0] == pytest.approx(expected_bin_0, rel=2e-2)
+        assert np.all(mplot.y > 0)
+        assert np.all(cplot.y > 0)
 
     else:
 
@@ -1824,7 +1844,7 @@ def test_get_xxx_component_plot_with_templates_data1dint_no_interp(session, labe
         # not check the actual values.
         #
         assert mplot.y == pytest.approx(cplot.y * ynorm)
-        assert numpy.all(mplot.y > 0)
+        assert np.all(mplot.y > 0)
 
 
 @requires_data
@@ -1844,10 +1864,10 @@ def test_get_source_component_plot_with_templates_datapha(interp, make_data_path
     # The actual data isn't too relevant, but pick similar x range
     # to load_template_with_interpolation-bb_data.dat
     #
-    chans = numpy.arange(1, 100, dtype=numpy.int16)
+    chans = np.arange(1, 100, dtype=np.int16)
     s.load_arrays(1, chans, chans * 0, DataPHA)
 
-    edges = numpy.linspace(1, 3, num=len(chans) + 1) * 1e4
+    edges = np.linspace(1, 3, num=len(chans) + 1) * 1e4
     arf = create_arf(edges[:-1], edges[1:])
     s.set_arf(arf)
 
@@ -1867,7 +1887,7 @@ def test_get_source_component_plot_with_templates_datapha(interp, make_data_path
     # not check the actual values.
     #
     assert mplot.y == pytest.approx(cplot.y * ynorm)
-    assert numpy.all(mplot.y > 0)
+    assert np.all(mplot.y > 0)
 
 
 @requires_data
@@ -1887,10 +1907,10 @@ def test_get_model_component_plot_with_templates_datapha(interp, make_data_path)
     # The actual data isn't too relevant, but pick similar x range
     # to load_template_with_interpolation-bb_data.dat
     #
-    chans = numpy.arange(1, 100, dtype=numpy.int16)
+    chans = np.arange(1, 100, dtype=np.int16)
     s.load_arrays(1, chans, chans * 0, DataPHA)
 
-    edges = numpy.linspace(1, 3, num=len(chans) + 1) * 1e4
+    edges = np.linspace(1, 3, num=len(chans) + 1) * 1e4
     arf = create_arf(edges[:-1], edges[1:])
     s.set_arf(arf)
 
@@ -1910,7 +1930,7 @@ def test_get_model_component_plot_with_templates_datapha(interp, make_data_path)
     # not check the actual values.
     #
     assert mplot.y == pytest.approx(cplot.y * ynorm)
-    assert numpy.all(mplot.y > 0)
+    assert np.all(mplot.y > 0)
 
 
 @requires_data
@@ -1934,18 +1954,18 @@ def test_compare_get_model_component_plot_with_templates(interp, make_data_path)
     # array is normally used for 1D non-integrated) we can try
     # and get the same values used.
     #
-    chans = numpy.arange(1, NBINS + 1, dtype=numpy.int16)
+    chans = np.arange(1, NBINS + 1, dtype=np.int16)
     s.load_arrays("pha", chans, chans * 0, DataPHA)
 
     # Give the ARF a non-unit response so we can see if it has been
     # applied (or, can infer it has been applied since the model
     # component will apply it).
     #
-    edges = numpy.arange(10000, 30001, BIN_WIDTH)
-    arf = create_arf(edges[:-1], edges[1:], numpy.ones(NBINS) * SPECRESP)
+    edges = np.arange(10000, 30001, BIN_WIDTH)
+    arf = create_arf(edges[:-1], edges[1:], np.ones(NBINS) * SPECRESP)
     s.set_arf("pha", arf)
 
-    ones = numpy.ones(NBINS)
+    ones = np.ones(NBINS)
     s.load_arrays("int", edges[:-1], edges[1:], ones, Data1DInt)
     s.load_arrays("1d", edges[:-1], ones, Data1D)
 
@@ -1966,25 +1986,16 @@ def test_compare_get_model_component_plot_with_templates(interp, make_data_path)
     # In case the pathway is different from using the default dataset
     # identifier, check some basic things about the response.
     #
-    assert numpy.all(cplot_pha.y > 0)
-    assert numpy.all(cplot_int.y > 0)
-    assert numpy.all(cplot_1d.y > 0)
+    assert np.all(cplot_pha.y > 0)
+    assert np.all(cplot_int.y > 0)
+    assert np.all(cplot_1d.y > 0)
 
     assert cplot_int.xlo == pytest.approx(cplot_pha.xlo)
     assert cplot_1d.x == pytest.approx(cplot_pha.xlo)
-
-    # It looks like the model is not integrated across the bin for
-    # the 1DInt case.
-    #
-    assert cplot_1d.y == pytest.approx(cplot_int.y)
-
-    # The DataPHA result, when compared to Data1D is:
-    #
-    # a) multiplied by SPECRESP
-    # b) divided by BIN_WIDTH
-    #
-    r = cplot_int.y / cplot_pha.y
-    assert r == pytest.approx(ones * BIN_WIDTH / SPECRESP)
+    assert cplot_1d.y == pytest.approx(cplot_int.y / BIN_WIDTH)
+    # DataPHA is a not-integrated dataset (although maybe it should be)
+    # So it differs from Data1D only by the response.
+    assert cplot_pha.y == pytest.approx(cplot_1d.y * SPECRESP)
 
 
 @requires_data
@@ -2000,7 +2011,7 @@ def test_get_source_component_plot_with_templates_datapha_no_response(make_data_
 
     s = AstroSession()
 
-    chans = numpy.arange(1, 100, dtype=numpy.int16)
+    chans = np.arange(1, 100, dtype=np.int16)
     s.load_arrays(1, chans, chans * 0, DataPHA)
 
     bbtemp, ynorm = setup_template_model(s, make_data_path)
@@ -2028,7 +2039,7 @@ def test_get_model_component_plot_with_templates_datapha_no_response(make_data_p
 
     s = AstroSession()
 
-    chans = numpy.arange(1, 100, dtype=numpy.int16)
+    chans = np.arange(1, 100, dtype=np.int16)
     s.load_arrays(1, chans, chans * 0, DataPHA)
 
     bbtemp, ynorm = setup_template_model(s, make_data_path)
@@ -2040,7 +2051,7 @@ def test_get_model_component_plot_with_templates_datapha_no_response(make_data_p
 
     cplot = s.get_model_component_plot(bbtemp)
     assert cplot.title == "Model component: template.bbtemp"
-    assert numpy.all(cplot.y > 0)
+    assert np.all(cplot.y > 0)
 
 
 def check_stat_info_basic(sinfo, name, ids, numpoints, statval):
@@ -2058,7 +2069,7 @@ def check_stat_info_basic(sinfo, name, ids, numpoints, statval):
     assert sinfo.statval == pytest.approx(statval)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_stat_info_basic_one(session):
     """Check get_stat_info with one dataset"""
 
@@ -2079,7 +2090,7 @@ def test_get_stat_info_basic_one(session):
     check_stat_info_basic(sinfo[0], "Dataset [1]", [1], 3, 9)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_stat_info_basic_two(session):
     """Check get_stat_info with two datasets"""
 
@@ -2115,7 +2126,7 @@ def test_get_stat_info_astro_one(caplog):
     data = DataPHA("example", [1, 2, 3], [3, 7, 6])
     bkg = DataPHA("background", [1, 2, 3], [1, 1, 2])
 
-    egrid = numpy.asarray([0.1, 0.2, 0.4, 0.8])
+    egrid = np.asarray([0.1, 0.2, 0.4, 0.8])
     arf = create_arf(egrid[:-1], egrid[1:])
     data.set_arf(arf)
     bkg.set_arf(arf)
@@ -2148,7 +2159,7 @@ def test_get_stat_info_astro_two(caplog):
 
     bkg2 = DataPHA("background2", [1, 2, 3], [1, 1, 2])
 
-    egrid = numpy.asarray([0.1, 0.2, 0.4, 0.8])
+    egrid = np.asarray([0.1, 0.2, 0.4, 0.8])
     arf = create_arf(egrid[:-1], egrid[1:])
     data1.set_arf(arf)
     data2.set_arf(arf)
@@ -2181,7 +2192,7 @@ class DummyClass:
     pass
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_add_model_errors_out(session):
     """The model class needs to be derived from ArithmeticModel."""
 
@@ -2193,7 +2204,7 @@ def test_add_model_errors_out(session):
         s.add_model(DummyClass)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_source_with_convolved_model(session):
     """Check we get an error.
 
@@ -2273,7 +2284,7 @@ def test_set_full_model_pha_warning_response(caplog):
 
     s.load_arrays(1, [1, 2], [2, 4], DataPHA)
 
-    egrid = numpy.asarray([0.1, 0.2, 0.3])
+    egrid = np.asarray([0.1, 0.2, 0.3])
     s.set_arf(create_arf(egrid[:-1], egrid[1:], [10, 20]))
 
     gmdl = s.create_model_component("gauss1d", "gmdl")
@@ -2303,7 +2314,7 @@ def test_set_full_model_pha_warning_response_bkg():
     s.load_arrays(1, [1, 2], [2, 4], DataPHA)
     s.set_bkg(1, DataPHA("b", [1, 2], [1, 2]))
 
-    egrid = numpy.asarray([0.1, 0.2, 0.3])
+    egrid = np.asarray([0.1, 0.2, 0.3])
     s.set_arf(create_arf(egrid[:-1], egrid[1:], [10, 20]))
     s.set_arf(create_arf(egrid[:-1], egrid[1:], [5, 10]), bkg_id=1)
 
@@ -2376,7 +2387,7 @@ def test_fit_checks_kwarg(session, msg):
         s.fit(unknown_argument=True)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("alias,original",
                          [("compsource", "source_component"),
                           ("compmodel", "model_component")])
@@ -2441,7 +2452,7 @@ def test_notice_warning(caplog):
     s.load_arrays(1, [1, 2, 3], [1, 2, 3], DataPHA)
     s.load_arrays(2, [1, 2, 3], [1, 2, 3], DataPHA)
 
-    egrid = numpy.asarray([0.5, 0.7, 1.0, 2.0])
+    egrid = np.asarray([0.5, 0.7, 1.0, 2.0])
     elo = egrid[:-1]
     ehi = egrid[1:]
     rmf = create_delta_rmf(elo, ehi, e_min=elo, e_max=ehi)
@@ -2476,7 +2487,7 @@ def test_ignore_warning(caplog):
     s.load_arrays(1, [1, 2, 3], [1, 2, 3], DataPHA)
     s.load_arrays(2, [1, 2, 3], [1, 2, 3], DataPHA)
 
-    egrid = numpy.asarray([0.5, 0.7, 1.0, 2.0])
+    egrid = np.asarray([0.5, 0.7, 1.0, 2.0])
     elo = egrid[:-1]
     ehi = egrid[1:]
     rmf = create_delta_rmf(elo, ehi, e_min=elo, e_max=ehi)
@@ -2514,7 +2525,7 @@ def test_set_analysis_messages(caplog):
     s.load_arrays(2, [1, 2, 3], [1, 2, 3], DataPHA)
     s.load_arrays("foo", [1, 2, 3], [1, 2, 3], DataPHA)
 
-    egrid = numpy.asarray([0.5, 0.7, 1.0, 2.0])
+    egrid = np.asarray([0.5, 0.7, 1.0, 2.0])
     elo = egrid[:-1]
     ehi = egrid[1:]
     rmf = create_delta_rmf(elo, ehi, e_min=elo, e_max=ehi)
@@ -2700,13 +2711,13 @@ def test_save_resid_ascii_data2d(session, kwargs, expected, idval, tmp_path, ski
     check_save_ascii2d(session, expected, out, s.save_resid, idval, kwargs, check_str)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_load_template_model_error_mismatched_header(session, tmp_path):
     """Check error handling: col names and col values differ"""
 
     mfile = tmp_path / "model.dat"
     mfile.write_text("# XPAR YPAR MODELFLAG FILENAME\n" +
-                     f"1 2 foo.dat\n")
+                     "1 2 foo.dat\n")
 
     s = session()
     with pytest.raises(IOErr,
@@ -2714,13 +2725,13 @@ def test_load_template_model_error_mismatched_header(session, tmp_path):
         s.load_template_model("tmp", str(mfile))
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_load_template_model_error_no_pars(session, tmp_path):
     """Check error handling: no parameter column"""
 
     mfile = tmp_path / "model.dat"
     mfile.write_text("# MODELFLAG FILENAME\n" +
-                     f"1 foo.dat\n")
+                     "1 foo.dat\n")
 
     s = session()
     with pytest.raises(IOErr,
@@ -2728,13 +2739,13 @@ def test_load_template_model_error_no_pars(session, tmp_path):
         s.load_template_model("tmp", str(mfile))
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_load_template_model_error_no_modelfile(session, tmp_path):
     """Check error handling: no modelfile"""
 
     mfile = tmp_path / "model.dat"
     mfile.write_text("# XPAR YPAR\n" +
-                     f"1 2\n1 3\n")
+                     "1 2\n1 3\n")
 
     s = session()
     with pytest.raises(IOErr,
@@ -2742,13 +2753,13 @@ def test_load_template_model_error_no_modelfile(session, tmp_path):
         s.load_template_model("tmp", str(mfile))
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_load_template_model_error_no_modelflag(session, tmp_path):
     """Check error handling: no modelfile"""
 
     mfile = tmp_path / "model.dat"
     mfile.write_text("# XPAR YPAR FILENAME\n" +
-                     f"1 2 a.dat\n1 3 b.dat\n")
+                     "1 2 a.dat\n1 3 b.dat\n")
 
     s = session()
     with pytest.raises(IOErr,
@@ -2756,7 +2767,7 @@ def test_load_template_model_error_no_modelflag(session, tmp_path):
         s.load_template_model("tmp", str(mfile))
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_load_template_model_error_1_col(session, tmp_path):
     """Check error handling: template file has < 2 columns"""
 
@@ -2774,7 +2785,7 @@ def test_load_template_model_error_1_col(session, tmp_path):
         s.load_template_model("tmp", str(mfile))
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_load_template_model_error_multi_col(session, tmp_path):
     """Check error handling: template file has > 2 columns"""
 
@@ -2792,7 +2803,7 @@ def test_load_template_model_error_multi_col(session, tmp_path):
         s.load_template_model("tmp", str(mfile))
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_method_unknown(session):
     """Check we error out"""
 
@@ -2802,7 +2813,7 @@ def test_get_method_unknown(session):
         s.get_method("bob")
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_method_opt_unknown(session):
     """Check we error out"""
 
@@ -2814,7 +2825,7 @@ def test_get_method_opt_unknown(session):
         s.get_method_opt("bob")
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_method_opt_known(session):
     """Check we get a result.
 
@@ -2829,7 +2840,7 @@ def test_get_method_opt_known(session):
     assert s.get_method_opt("factor") == pytest.approx(100.0)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_set_iter_method_opt_unknown(session):
     """Check we error out"""
 
@@ -2839,7 +2850,7 @@ def test_set_iter_method_opt_unknown(session):
         s.set_iter_method_opt("bob", True)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_stat_unknown(session):
     """Check we error out"""
 
@@ -2849,7 +2860,7 @@ def test_get_stat_unknown(session):
         s.get_stat("bob")
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_indep(session):
     """Somehow we were not calling the Session version"""
 
@@ -2861,7 +2872,7 @@ def test_get_indep(session):
     assert got[0] == pytest.approx([2, 3, 4])
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_dims(session):
     """Somehow we were not calling the Session version"""
 
@@ -2872,7 +2883,7 @@ def test_get_dims(session):
     assert got == (2, 3)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("etype", ["stat", "sys"])
 @pytest.mark.parametrize("idval", [None, "bob"])
 def test_load_xxxerror(session, etype, idval, tmp_path, skip_if_no_io):
@@ -2898,7 +2909,7 @@ def test_load_xxxerror(session, etype, idval, tmp_path, skip_if_no_io):
     assert get(idval) == pytest.approx([1.1, 2.2, 0.0])
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("idval", [None, "bob"])
 def test_fake_fixed(session, idval):
     """Basic check of fake"""
@@ -2927,14 +2938,14 @@ def test_fake_fixed(session, idval):
     assert s.get_dep(idval) == pytest.approx([4, 7, 11])
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("idval", [None, "bob"])
 def test_fake_random(session, idval):
     """Basic check of fake"""
 
     s = session()
     s._add_model_types(sherpa.models.basic)
-    s.set_rng(numpy.random.RandomState(735))
+    s.set_rng(np.random.RandomState(735))
 
     s.load_arrays(idval, [2, 5, 9], [12, 13, 14])
     mdl = s.create_model_component("polynom1d", "mdl")
@@ -2954,7 +2965,7 @@ def test_fake_random(session, idval):
     assert s.get_dep(idval) == pytest.approx([9, 4, 11])
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_save_filter_excluded_everything(session, tmp_path):
     """Check we error out"""
 
@@ -2971,7 +2982,7 @@ def test_save_filter_excluded_everything(session, tmp_path):
         s.save_filter(str(ofile))
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_save_filter_noticed_everything(session, tmp_path):
     """Check we error out"""
 
@@ -2985,7 +2996,7 @@ def test_save_filter_noticed_everything(session, tmp_path):
         s.save_filter(str(ofile))
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_add_model_types_simple(session):
     """coverage check"""
 
@@ -2995,10 +3006,10 @@ def test_add_model_types_simple(session):
     s._add_model_types(sherpa.models.basic)
 
     # This will need updating if models are added to basic
-    assert len(s.list_models()) == 31
+    assert len(s.list_models()) == 33
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_add_model_types_scalar(session):
     """coverage check"""
 
@@ -3007,10 +3018,10 @@ def test_add_model_types_scalar(session):
                        baselist=ArithmeticModel)
 
     # This will need updating if models are added to basic
-    assert len(s.list_models()) == 31
+    assert len(s.list_models()) == 33
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_model_component_sent_str(session):
     """Just to match test_get_model_component_sent_model"""
 
@@ -3021,7 +3032,7 @@ def test_get_model_component_sent_str(session):
     assert s.get_model_component("g1") == mdl
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_model_component_sent_model(session):
     """coverage check"""
 
@@ -3032,7 +3043,7 @@ def test_get_model_component_sent_model(session):
     assert s.get_model_component(mdl) == mdl
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_create_model_component_sent_model(session):
     """coverage check"""
 
@@ -3043,7 +3054,7 @@ def test_create_model_component_sent_model(session):
     assert s.create_model_component(mdl) == mdl
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_create_model_component_sent_unknown(session):
     """coverage check"""
 
@@ -3054,7 +3065,7 @@ def test_create_model_component_sent_unknown(session):
         s.create_model_component("notamodel1d", "g1")
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_reset_sent_model(session):
     """Check model behavior"""
 
@@ -3075,7 +3086,7 @@ def test_reset_sent_model(session):
     assert mdl.c0.val == pytest.approx(2)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_reset_sent_id(session):
     """Check behavior when sent an id"""
 
@@ -3102,7 +3113,7 @@ def test_reset_sent_id(session):
     assert mdl2.pos.val == pytest.approx(10)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_reset_sent_nothing(session):
     """Check behavior when sent nothing"""
 
@@ -3129,7 +3140,7 @@ def test_reset_sent_nothing(session):
     assert mdl2.pos.val == pytest.approx(10)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_model_type_basic(session):
     """Check behavior"""
 
@@ -3146,7 +3157,7 @@ def test_get_model_type_basic(session):
     assert s.get_model_type(mdl1 + mdl2) == "binaryopmodel"
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_model_pars_str(session):
     """Check behavior"""
 
@@ -3157,7 +3168,7 @@ def test_get_model_pars_str(session):
     assert s.get_model_pars("g1") == ["fwhm", "pos", "ampl"]
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_model_pars_model(session):
     """Check behavior"""
 
@@ -3168,7 +3179,7 @@ def test_get_model_pars_model(session):
     assert s.get_model_pars(mdl) == ["fwhm", "pos", "ampl"]
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_num_par(session):
     """Check behavior"""
 
@@ -3185,7 +3196,7 @@ def test_get_num_par(session):
     assert s.get_num_par(2) == 3
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_model_component_checks_model_name(session):
     """Check corner case"""
 
@@ -3197,7 +3208,7 @@ def test_model_component_checks_model_name(session):
         s.create_model_component("gauss1d", "gauss1d")
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_model_component_checks_builtin_name(session):
     """Check corner case"""
 
@@ -3209,7 +3220,7 @@ def test_model_component_checks_builtin_name(session):
         s.create_model_component("gauss1d", "exit")
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_conf_opt_none(session):
     """Check corner case
 
@@ -3233,7 +3244,6 @@ def check_text_output(path, header, coldata):
 
     # Use the same logic as test_astro_ui_unit.py.
     #
-    from sherpa.astro import io
     if io.backend.name == "crates":
         expected = f"#TEXT/SIMPLE\n# {header}\n"
     elif io.backend.name == "pyfits":
@@ -3371,7 +3381,7 @@ def test_check_get_source_and_model_with_background():
     s.set_backscal(2)
     s.set_backscal(8, bkg_id=1)
 
-    egrid = numpy.asarray([0.1, 0.2, 0.4, 0.8])
+    egrid = np.asarray([0.1, 0.2, 0.4, 0.8])
     elo = egrid[:-1]
     ehi = egrid[1:]
     rmf = create_delta_rmf(elo, ehi, e_min=elo, e_max=ehi)
@@ -3414,7 +3424,7 @@ def test_calc_model_sum_of_bkg():
     s.load_arrays(1, [1, 2, 3], [4, 5, 6], DataPHA)
     s.set_bkg(DataPHA("x", [1, 2, 3], [9, 2, 1]))
 
-    egrid = numpy.asarray([0.1, 0.2, 0.4, 0.8])
+    egrid = np.asarray([0.1, 0.2, 0.4, 0.8])
     elo = egrid[:-1]
     ehi = egrid[1:]
     rmf = create_delta_rmf(elo, ehi, e_min=elo, e_max=ehi)
@@ -3457,7 +3467,7 @@ def test_calc_source_sum_of_bkg():
     s.load_arrays(1, [1, 2, 3], [4, 5, 6], DataPHA)
     s.set_bkg(DataPHA("x", [1, 2, 3], [9, 2, 1]))
 
-    egrid = numpy.asarray([0.1, 0.2, 0.4, 0.8])
+    egrid = np.asarray([0.1, 0.2, 0.4, 0.8])
     elo = egrid[:-1]
     ehi = egrid[1:]
     rmf = create_delta_rmf(elo, ehi, e_min=elo, e_max=ehi)
@@ -3514,7 +3524,7 @@ def test_bkg_fit_data_with_no_model():
     s.set_bkg(DataPHA("ex", [1, 2, 3], [2, 0, 1]))
     s.set_bkg(DataPHA("ex", [1, 2, 3], [2, 0, 1]), bkg_id=2)
 
-    egrid = numpy.asarray([0.1, 0.2, 0.4, 0.8])
+    egrid = np.asarray([0.1, 0.2, 0.4, 0.8])
     elo = egrid[:-1]
     ehi = egrid[1:]
     rmf = create_delta_rmf(elo, ehi, e_min=elo, e_max=ehi)
@@ -3533,7 +3543,7 @@ def test_bkg_fit_data_with_no_model():
         s.get_stat_info()
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_do_not_fold_all_models(session, tmp_path, skip_if_no_io):
     """Corner case of _add_convolution_models
 
@@ -3587,7 +3597,7 @@ def test_do_not_fold_all_models(session, tmp_path, skip_if_no_io):
     assert tbl2([1, 2, 3]) == pytest.approx([10, 5, 2])
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_delete_psf_not_there(session):
     """delete_psf does nothing if no PSF exist"""
 
@@ -3597,7 +3607,7 @@ def test_delete_psf_not_there(session):
     assert s.list_psf_ids() == []
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_delete_psf_there(session):
     """delete_psf removes the PSF"""
 
@@ -3617,7 +3627,7 @@ def test_delete_psf_there(session):
     assert s.list_psf_ids() == [1]
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_fit_ignores_repeated_otherid(session, caplog):
 
     s = session()
@@ -3685,22 +3695,23 @@ def test_fit_ignores_repeated_otherid(session, caplog):
     assert s.calc_chisqr("1", 1, 1, "1") == pytest.approx(d2 + d1)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_get_draws_wants_errors(session):
+    """This test was changed in #2374 but the test name kept as is."""
 
     s = session()
     s._add_model_types(sherpa.models.basic)
 
     s.load_arrays(1, [1, 2], [2, 5])
     s.set_source(1, "const1d.foo")
+    s.set_stat("cash")
     s.fit()
 
-    with pytest.raises(SessionErr,
-                       match="covariance has not been performed"):
-        s.get_draws(niter=1)
+    # Prior to #2374 this would error out. Now just check it passes.
+    _ = s.get_draws(niter=1)
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("method", ["proj", "unc"])
 def test_get_int_xxx_otherids(method, session):
     """Corner case.
@@ -3736,7 +3747,7 @@ def test_get_int_xxx_otherids(method, session):
     assert plot.y == pytest.approx([125, 101, 86, 80, 83])
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("method", ["proj", "unc"])
 def test_get_reg_xxx_otherids(method, session):
     """Corner case.
@@ -3851,7 +3862,7 @@ def test_pack_image():
     assert s.pack_image() is not None
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 @pytest.mark.parametrize("idval", [None, 1, "bob"])
 def test_show_kernel(session, idval):
 
@@ -3879,7 +3890,7 @@ def test_show_kernel(session, idval):
     assert len(toks) == 12
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_show_kernel_multi(session):
 
     s = session()
@@ -3905,7 +3916,7 @@ def test_show_kernel_multi(session):
     assert len(toks) == 3
 
 
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_load_conv_model_instance(session):
     """Corner case"""
 
@@ -3913,10 +3924,10 @@ def test_load_conv_model_instance(session):
     s._add_model_types(sherpa.models.basic)
 
     ngl = s.create_model_component("normgauss1d", "ngl")
-    s.list_model_components() == ["ngl"]
+    assert s.list_model_components() == ["ngl"]
 
     s.load_conv("bobby", ngl)
-    s.list_model_components() == ["ngl", "bobby"]
+    assert s.list_model_components() == ["bobby", "ngl"]
 
     got = s.get_model_component("bobby")
     assert isinstance(got, ConvolutionKernel)
@@ -3939,7 +3950,7 @@ def check_fit_results(s, datasets, parnames, parvals, istatval, statval, numpoin
 
 
 @pytest.mark.parametrize("id1", [1, 2])
-@pytest.mark.parametrize("session", [Session, AstroSession])
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
 def test_fit_data1d_mix_data(id1, session):
     """Check what happens with a mix of datasets with/without data.
 
@@ -3988,7 +3999,7 @@ def test_fit_datapha_mix_data(id1):
     # We allow ARF-only analysis, so test it. The fit seems to ignore
     # the bin widths in this case.
     #
-    egrid = numpy.asarray([0.2, 0.5, 0.9])
+    egrid = np.asarray([0.2, 0.5, 0.9])
     arf = create_arf(egrid[:-1], egrid[1:])
     s.set_arf(1, arf)
     s.set_arf(2, arf)
@@ -4027,7 +4038,7 @@ def test_fit_datapha_mix_data_with_bkg(id1):
     # We allow ARF-only analysis, so test it. The fit seems to ignore
     # the bin widths in this case.
     #
-    egrid = numpy.asarray([0.2, 0.5, 0.9])
+    egrid = np.asarray([0.2, 0.5, 0.9])
     arf = create_arf(egrid[:-1], egrid[1:])
     s.set_arf(1, arf)
     s.set_arf(2, arf)
@@ -4071,7 +4082,7 @@ def test_fit_datapha_mix_data_only_bkg(id1):
     # We allow ARF-only analysis, so test it. The fit seems to ignore
     # the bin widths in this case.
     #
-    egrid = numpy.asarray([0.2, 0.5, 0.9])
+    egrid = np.asarray([0.2, 0.5, 0.9])
     arf = create_arf(egrid[:-1], egrid[1:])
     s.set_arf(1, arf)
     s.set_arf(2, arf)
@@ -4124,7 +4135,7 @@ def test_fit_datapha_mix_data_only_bkg_no_response(id1):
     # We allow ARF-only analysis, so test it. The fit seems to ignore
     # the bin widths in this case.
     #
-    egrid = numpy.asarray([0.2, 0.5, 0.9])
+    egrid = np.asarray([0.2, 0.5, 0.9])
     arf = create_arf(egrid[:-1], egrid[1:])
     s.set_arf(1, arf)
     s.set_arf(2, arf)
@@ -4165,7 +4176,7 @@ def test_fit_datapha_mix_data_with_bkg_sensible():
     # We allow ARF-only analysis, so test it. The fit seems to ignore
     # the bin widths in this case.
     #
-    egrid = numpy.asarray([0.2, 0.5, 0.9])
+    egrid = np.asarray([0.2, 0.5, 0.9])
     arf = create_arf(egrid[:-1], egrid[1:])
     s.set_arf(1, arf)
     s.set_arf(2, arf)
@@ -4203,10 +4214,10 @@ def test_set_fit_works(session):
 
     s = session()
 
-    rng = numpy.random.RandomState()
+    rng = np.random.RandomState()
     s.set_rng(rng)
     got = s.get_rng()
-    assert isinstance(got, numpy.random.RandomState)
+    assert isinstance(got, np.random.RandomState)
 
     s.set_rng(None)
     got = s.get_rng()
@@ -4221,3 +4232,451 @@ def test_set_fit_checks_arg(session):
     with pytest.raises(ArgumentTypeErr,
                        match="^'rng' must be a Generator or None$"):
         s.set_rng(1234)
+
+
+@pytest.mark.parametrize("offset", [0, 1, 5])
+def test_dataspace1d_datapha_offset(offset):
+    """Ensure we can create the correct channel numbers for DataPHA"""
+
+    s = AstroSession()
+    detchans = 10
+    s.dataspace1d(offset, offset + detchans - 1, dstype=DataPHA)
+    d = s.get_data()
+    assert isinstance(d, DataPHA)
+    assert len(d.channel) == detchans
+    assert d.counts == pytest.approx(np.zeros(detchans))
+    chans = np.linspace(offset, detchans - 1 + offset, detchans)
+    assert d.channel == pytest.approx(chans)
+
+
+@pytest.mark.parametrize("offset", [0, 1, 5])
+def test_dataspace1d_datapha_offset_bkg(offset):
+    """Can we set the background correctly"""
+
+    s = AstroSession()
+    detchans = 10
+
+    # Need to create the data first
+    s.dataspace1d(offset, offset + detchans - 1, dstype=DataPHA)
+
+    # Now the background
+    s.dataspace1d(offset, offset + detchans - 1, bkg_id=1,
+                  dstype=DataPHA)
+
+    d = s.get_bkg()
+    assert isinstance(d, DataPHA)
+    assert len(d.channel) == detchans
+    assert d.counts == pytest.approx(np.zeros(detchans))
+    chans = np.linspace(offset, detchans - 1 + offset, detchans)
+    assert d.channel == pytest.approx(chans)
+
+
+@pytest.mark.parametrize("start,stop,step,numbins",
+                         [[1, 1, 1, None],
+                          [1, 0, 1, None],
+                          # [1, 5, 20, None]  raises a DataErr, see below
+                          ])
+def test_dataspace1d_datapha_invalid_args_type(start, stop, step, numbins):
+    """What happens with invalid arguments?
+
+    These errors come from sherpa.utils.dataspace1d
+    """
+
+    s = AstroSession()
+    detchans = 10
+
+    # The error message is hard to test programatically.
+    with pytest.raises(TypeError):
+        s.dataspace1d(start, stop, step=step, numbins=numbins,
+                      dstype=DataPHA)
+
+
+@pytest.mark.parametrize("start,stop,step,numbins",
+                         [[1, 5, 0.5, None],
+                          [1, 5, 1.1, None],
+                          [1, 5, 20, None],
+                          [1, 5, 1, 2],
+                          [1.1, 5, 1, None],
+                          # Note: the following does not fail as the
+                          # 5.1 gets morphed into 6, and we do not
+                          # check the input arguments as this does
+                          # not seem worth doing
+                          # [1, 5.1, 1, None]
+                          ])
+def test_dataspace1d_datapha_invalid_args_data(start, stop, step, numbins):
+    """What happens with invalid arguments?
+
+    These errors come from sherpa.astro.ui.utils.dataspace1d
+    """
+
+    s = AstroSession()
+    detchans = 10
+
+    # The error message is hard to test programatically.
+    with pytest.raises(DataErr):
+        s.dataspace1d(start, stop, step=step, numbins=numbins,
+                      dstype=DataPHA)
+
+
+# Ideally there would be a test of the low-level code, but it's
+# important to check all the pieces tie together in the UI layer.
+#
+def setup_multicore_data(s: Session) -> tuple[ArithmeticModel, ArithmeticModel]:
+    """Create data and model for fitting.
+
+    The idea is to have a complex-enough dataset for fitting.  It
+    should really be fit with a Poisson statistic, but the meaning of
+    the data is secondary here to the mechanics of the process.
+
+    """
+
+    # Use a known random generator that is unlikely to change.
+    #
+    rng = np.random.RandomState(28567883)
+    x = np.linspace(10, 20, 101)
+
+    cpt1 = s.create_model_component("pseudovoigt1d", "cpt1")
+    cpt2 = s.create_model_component("pseudovoigt1d", "cpt2")
+
+    cpt1.pos = 14
+    cpt2.pos = 16
+    cpt1.fwhm = 2
+    cpt2.fwhm = 1
+    cpt2.ampl = 0.5
+
+    y = 40 * (cpt1(x) + cpt2(x))
+    ynoise = poisson_noise(y, rng=rng)
+
+    s.load_arrays(1, x, ynoise)
+
+    # Set up the model
+    g1 = s.create_model_component("gauss1d", "g1")
+    g2 = s.create_model_component("gauss1d", "g2")
+    s.set_model(g1 + g2)
+
+    g1.pos = 13
+    g2.pos = 17
+    g1.fwhm = 1
+    g2.fwhm = 1
+
+    # Scale the normalization to match the data. Note that sherpa.ui does
+    # not have calc_data_sum / calc_model_sum.
+    #
+    dsum = ynoise.sum()
+    msum = (g1 + g2)(x).sum()
+    g1.ampl.val = dsum / msum
+    g2.ampl.val = dsum / msum
+
+    return g1, g2
+
+
+# Note: gridsearch is too slow to test this way
+#
+@pytest.mark.skipif(not multi, reason="multi-core support not enabled")
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
+@pytest.mark.parametrize("ncores", [1, pytest.param(2, marks=pytest.mark.cores), 3])
+def test_method_numcores_levmar(session, ncores):
+    """Check we can use numcores>1 with levmar"""
+
+    s = session()
+    s._add_model_types(sherpa.models.basic)
+    s._add_model_types(sherpa.astro.models)
+
+    s.set_method("levmar")
+    assert s.get_method_opt("numcores") == 1
+    g1, g2 = setup_multicore_data(s)
+
+    s.set_method_opt("numcores", ncores)
+
+    s.fit()
+    fr = s.get_fit_results()
+    assert fr.succeeded
+    assert fr.nfev == 86
+
+    # This is a regression test so the values may need to be updated
+    # if there are code changes.
+    #
+    assert s.calc_stat() == pytest.approx(36.361386219144144)
+    assert g1.fwhm.val == pytest.approx(1.9300181)
+    assert g1.pos.val == pytest.approx(13.9416281)
+    assert g1.ampl.val == pytest.approx(15.640982)
+    assert g2.fwhm.val == pytest.approx(0.93861216)
+    assert g2.pos.val == pytest.approx(15.996664)
+    assert g2.ampl.val == pytest.approx(17.5676458)
+
+
+@pytest.mark.skipif(not multi, reason="multi-core support not enabled")
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
+@pytest.mark.parametrize("ncores", [1, pytest.param(2, marks=pytest.mark.cores), 3])
+def test_errors_numcores_levmar_proj(session, ncores):
+    """Check we can use numcores>1 with proj"""
+
+    s = session()
+    s._add_model_types(sherpa.models.basic)
+    s._add_model_types(sherpa.astro.models)
+
+    s.set_method("levmar")
+    g1, g2 = setup_multicore_data(s)
+
+    s.set_method_opt("numcores", ncores)
+    s.set_proj_opt("numcores", ncores)
+
+    s.fit()
+    s.proj()
+    er = s.get_proj_results()
+
+    expected_min = [-0.21564270748219488, -0.08639213346164719,
+                    -1.617272949347591, -0.12547690776049508, -0.056782009516933685,
+                    -2.3698218720245747]
+    expected_max = [0.25876915334935, 0.09161118250645264,
+                    1.674625672058838, 0.14154111359757932, 0.057580058182037645,
+                    2.465752208364928]
+
+    assert er.nfits == 91
+    assert er.parnames == ("g1.fwhm", "g1.pos", "g1.ampl",
+                           "g2.fwhm", "g2.pos", "g2.ampl")
+    assert er.parmins == pytest.approx(expected_min)
+    assert er.parmaxes == pytest.approx(expected_max)
+
+
+@pytest.mark.skipif(not multi, reason="multi-core support not enabled")
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
+@pytest.mark.parametrize("ncores", [1, pytest.param(2, marks=pytest.mark.cores), 3])
+def test_errors_numcores_levmar_conf(session, ncores):
+    """Check we can use numcores>1 with conf"""
+
+    s = session()
+    s._add_model_types(sherpa.models.basic)
+    s._add_model_types(sherpa.astro.models)
+
+    s.set_method("levmar")
+    g1, g2 = setup_multicore_data(s)
+
+    s.set_method_opt("numcores", ncores)
+    s.set_conf_opt("numcores", ncores)
+
+    s.fit()
+    s.conf()
+    er = s.get_conf_results()
+
+    expected_min = [-0.21477888015062274, -0.08681341855843705,
+                    -1.6174209957119814, -0.1253305806729782, -0.056762396167645335,
+                    -2.371195730565118]
+    expected_max = [0.25896816939546996, 0.09163144070870466,
+                    1.6707992758440593, 0.1409228050875413, 0.05738787459702266,
+                    2.4592801192590272]
+
+    assert er.nfits == 53
+    assert er.parnames == ("g1.fwhm", "g1.pos", "g1.ampl",
+                           "g2.fwhm", "g2.pos", "g2.ampl")
+    assert er.parmins == pytest.approx(expected_min)
+    assert er.parmaxes == pytest.approx(expected_max)
+
+
+def check_moncar_left(g) -> None:
+    """Check the gauss1d object represents the source at x=14"""
+
+    assert g.fwhm.val == pytest.approx(1.929922245)
+    assert g.pos.val == pytest.approx(13.94163747)
+    assert g.ampl.val == pytest.approx(15.6415652)
+
+
+def check_moncar_right(g) -> None:
+    """Check the gauss1d object represents the source at x=16"""
+
+    assert g.fwhm.val == pytest.approx(0.93857467)
+    assert g.pos.val == pytest.approx(15.9966625)
+    assert g.ampl.val == pytest.approx(17.5683955)
+
+
+def check_moncar(ncores, fr, g1, g2) -> None:
+    """Check moncar results for a given ncores"""
+
+    match ncores:
+
+        case 1:
+            # The result seems to depend on architecture, so include a
+            # test for this (so we know if/when this assumption
+            # changes).
+            #
+            if platform.machine() == "x86_64":
+                nexp = 13788
+                gleft = g2
+                gright = g1
+
+            else:
+                # This is known to work with Linux/aarch64 and
+                # Darwin/arm64.
+                nexp = 13785
+                gleft = g1
+                gright = g2
+
+        case 2:
+            # These do not seem to depend on architecture.
+            nexp = 7243
+            gleft = g1
+            gright = g2
+
+        case 3:
+            # These do not seem to depend on architecture.
+            nexp = 6535
+            gleft = g1
+            gright = g2
+
+        case _:
+            assert False
+
+    # Check the parameter values before the number of steps since, in
+    # most cases, we care more about the final fit than the number of
+    # evaluations being the same.
+    #
+    check_moncar_left(gleft)
+    check_moncar_right(gright)
+    assert fr.nfev == nexp, (fr.nfev, nexp, ncores, platform.uname())
+
+
+@pytest.mark.skipif(not multi, reason="multi-core support not enabled")
+@pytest.mark.parametrize("session", [pytest.param(Session, marks=pytest.mark.session), AstroSession])
+@pytest.mark.parametrize("ncores", [1, pytest.param(2, marks=pytest.mark.cores), 3])
+def test_method_numcores_moncar(session, ncores):
+    """Check we can use numcores>1 with moncar"""
+
+    s = session()
+    s._add_model_types(sherpa.models.basic)
+    s._add_model_types(sherpa.astro.models)
+
+    s.set_method("moncar")
+    assert s.get_method_opt("numcores") == 1
+    assert s.get_method_opt("rng") is None
+    g1, g2 = setup_multicore_data(s)
+
+    s.set_method_opt("numcores", ncores)
+
+    assert s.get_rng() is None  # Note if this changes
+
+    rng = np.random.RandomState(8273)
+    s.set_method_opt("rng", rng)
+
+    s.fit()
+    fr = s.get_fit_results()
+    assert fr.succeeded
+    assert fr.statval == pytest.approx(36.36138580050819)
+    check_moncar(ncores, fr, g1, g2)
+
+
+# It is important to check Session as well as AstroSession here, hence
+# no pytest.mark.session. The test is fast.
+#
+@pytest.mark.parametrize("session", [Session, AstroSession])
+def test_send_fit_record_steps(session):
+    """Check we can send the record_steps argument to fit.
+
+    See issue #2318.
+    """
+
+    s = session()
+    s._add_model_types(sherpa.models.basic)
+
+    s.load_arrays(1, [1, 2, 3], [4, 5, 7])
+    mdl = s.create_model_component("scale1d", "mdl")
+    s.set_source(mdl)
+
+    # Explicit settings for the fit; the idea is just to get a quick
+    # fit, not be statistically rigorous.
+    #
+    s.set_stat("leastsq")
+    s.set_method("levmar")
+
+    s.fit(record_steps=True)
+    fr = s.get_fit_results()
+    assert fr.succeeded
+
+    steps = fr.record_steps
+    assert steps is not None
+
+    # Check that the number of elements in record_steps matches the
+    # number of evaluations plus 1. Unfortunately, for levmar this
+    # does not hold and we get an extra iteration. As this is just
+    # to check we get sensible values back treat this as a regression
+    # test.
+    #
+    assert fr.nfev == 4
+    # assert len(steps) == (fr.nfev + 1)
+    assert len(steps) == (fr.nfev + 2)
+
+    # Do we have the expected columns?
+    #
+    assert steps.dtype.names == ('nfev', 'statistic', 'mdl.c0')
+
+    # The column values depend on the optimization and other parts
+    # of the system, so these checks may need to be changed or
+    # possibly not done here (as this is not really a test of the
+    # optimizer, just that we can get the data).
+    #
+    assert steps['nfev'] == pytest.approx(np.arange(6))
+
+    c0s = np.asarray([1, 1, 1.00034527, 5.33333333, 5.33517476,
+                      5.33333333])
+    assert steps['mdl.c0'] == pytest.approx(c0s)
+
+    # The stats field could be calculated from c0s and calling
+    # calc_stat, as an external check, but leave that for now.
+    #
+    stats = np.asarray([61, 61, 60.99102342, 4.66666667, 4.66667684,
+                        4.66666667])
+    assert steps['statistic'] == pytest.approx(stats)
+
+
+@pytest.mark.parametrize("session", [Session, AstroSession])
+def test_plot_fit_resid_get_labels(session):
+    """Regression test for plot object handling with plot_fit_xxx
+
+    This should check all the residual-style plots, but assume if it
+    holds for plot_fit_resid then it will for the others too.
+
+    """
+
+    s = session()
+    s._add_model_types(sherpa.models.basic)
+
+    s.load_arrays(1, [1, 2, 3], [4, 5, 7])
+    mdl = s.create_model_component("scale1d", "mdl")
+    mdl.c0 = 6
+    s.set_source(mdl)
+
+    s.plot_fit_resid()
+
+    fplot = s.get_fit_plot(recalc=False, copy=False)
+    dplot = s.get_data_plot(recalc=False, copy=False)
+    mplot = s.get_model_plot(recalc=False, copy=False)
+    rplot = s.get_resid_plot(recalc=False, copy=False)
+
+    # Do these objects respect the changes that the plot_fit_resid
+    # call to handle labels?
+    #
+    assert fplot.dataplot.xlabel == ''
+    assert fplot.modelplot.xlabel == ''
+    assert dplot.xlabel == ''
+    assert mplot.xlabel == ''
+    assert rplot.title == ''
+
+    # Check whether they have changed.
+    #
+    fplot2 = s.get_fit_plot(recalc=False, copy=False)
+    dplot2 = s.get_data_plot(recalc=True, copy=False)
+    mplot2 = s.get_model_plot(recalc=True, copy=False)
+    rplot2 = s.get_resid_plot(recalc=True, copy=False)
+    assert fplot2.dataplot.xlabel == 'x'
+    assert fplot2.modelplot.xlabel == 'x'
+    assert dplot2.xlabel == 'x'
+    assert mplot2.xlabel == 'x'
+    assert rplot2.title == 'Residuals'
+
+    # Thanks to the way we create these objects, note that the
+    # original objects have also been updated.
+    #
+    assert fplot.dataplot.xlabel == 'x'
+    assert fplot.modelplot.xlabel == 'x'
+    assert dplot.xlabel == 'x'
+    assert mplot.xlabel == 'x'
+    assert rplot.title == 'Residuals'

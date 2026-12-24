@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2010, 2015 - 2024
+#  Copyright (C) 2010, 2015-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -20,37 +20,62 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 import logging
 import os
+from typing import Any
 import sys
-from typing import Callable, Optional, Sequence, Union
-import warnings
+from types import MethodType
 
 import numpy as np
 
-import sherpa.ui.utils
+# This provides warning messages to the user when optional parts of
+# the system are not available, such as plotting and I/O backends. The
+# required modules are "re-loaded" below.
+#
+import sherpa.astro.all
+
+import sherpa.astro.background
+import sherpa.astro.data
+from sherpa.astro.data import DataIMG, DataIMGInt, DataPHA, \
+    DataARF, DataRMF
+from sherpa.astro import fake
+import sherpa.astro.flux
+import sherpa.astro.instrument
 from sherpa.astro.instrument import create_arf, create_delta_rmf, \
     create_non_delta_rmf, has_pha_response
-from sherpa.ui.utils import _check_type, _check_str_type, _is_str, \
-    get_plot_prefs
-from sherpa.utils import is_subclass, sao_arange, send_to_pager
+import sherpa.astro.io
+import sherpa.astro.plot
+import sherpa.astro.sim
+from sherpa.astro.ui import serialize
+import sherpa.astro.utils
+
+import sherpa.data
+from sherpa.data import Data, Data1D, Data1DAsymmetricErrs, Data2D, \
+    Data2DInt
+from sherpa.fit import Fit
+import sherpa.io
+from sherpa.models.basic import UserModel
+from sherpa.models.model import Model
+import sherpa.plot
+from sherpa.sim import NormalParameterSampleFromScaleMatrix, \
+    ReSampleData
+from sherpa.sim.sample import ClipValue
+from sherpa.stats import Cash, CStat, WStat
+
+import sherpa.ui.utils
+from sherpa.ui.utils import _check_type, _check_str_type, _is_str, cpy
+
+import sherpa.utils
+from sherpa.utils import bool_cast, get_error_estimates, is_subclass, \
+    sao_arange, send_to_pager
 from sherpa.utils.err import ArgumentErr, ArgumentTypeErr, DataErr, \
     IdentifierErr, ImportErr, IOErr, ModelErr
 from sherpa.utils.numeric_types import SherpaFloat
-from sherpa.utils.types import IdType
-from sherpa.data import Data1D, Data1DAsymmetricErrs, Data2D, Data2DInt
-import sherpa.astro.all
-import sherpa.astro.plot
-from sherpa.astro.ui import serialize
-from sherpa.fit import Fit
-from sherpa.sim import NormalParameterSampleFromScaleMatrix
-from sherpa.stats import Cash, CStat, WStat
-from sherpa.models.basic import TableModel
-from sherpa.models.model import Model
-from sherpa.astro import fake
-from sherpa.astro.data import DataIMG, DataIMGInt, DataPHA
-import sherpa.astro.instrument
+from sherpa.utils.types import IdType, IdTypes, PrefsType
 
 warning = logging.getLogger(__name__).warning
 info = logging.getLogger(__name__).info
@@ -99,8 +124,8 @@ def _get_image_filter(data: DataIMG) -> str:
 
 
 def _pha_report_filter_change(session: Session,
-                              idval: Optional[IdType],
-                              bkg_id: Optional[IdType],
+                              idval: IdType | None,
+                              bkg_id: IdType | None,
                               changefunc: Callable[[DataPHA], None]
                               ) -> None:
     """Change the PHA object and report the filter change
@@ -142,8 +167,8 @@ def _pha_report_filter_change(session: Session,
 
 
 def _check_pha_tabstops(data: DataPHA,
-                        tabStops: Optional[Union[str, list, np.ndarray]]
-                        ) -> Optional[np.ndarray]:
+                        tabStops: str | list | np.ndarray | None
+                        ) -> np.ndarray | None:
     """Validate the tabStops argument for the group_xxx calls.
 
     This converts from "nofilter" to numpy.zeros(nchan), where
@@ -182,9 +207,9 @@ def _check_pha_tabstops(data: DataPHA,
 
 
 def _save_errorcol(session: Session,
-                   idval: Optional[IdType],
+                   idval: IdType | None,
                    filename,
-                   bkg_id: Optional[IdType],
+                   bkg_id: IdType | None,
                    clobber,
                    asciiflag,
                    get_err,
@@ -217,8 +242,8 @@ def _save_errorcol(session: Session,
 
     """
 
-    clobber = sherpa.utils.bool_cast(clobber)
-    asciiflag = sherpa.utils.bool_cast(asciiflag)
+    clobber = bool_cast(clobber)
+    asciiflag = bool_cast(asciiflag)
     if filename is None:
         idval, filename = filename, idval
 
@@ -259,8 +284,8 @@ class Session(sherpa.ui.utils.Session):
     ###########################################################################
 
     def _fix_background_id(self,
-                           id: Optional[IdType],
-                           bkg_id: Optional[IdType]
+                           id: IdType | None,
+                           bkg_id: IdType | None
                            ) -> IdType:
         """Validate the background id.
 
@@ -308,9 +333,9 @@ class Session(sherpa.ui.utils.Session):
             data = self._get_pha_data(id)
             return data.default_background_id
 
-            # return self._default_id
-
-        # We rely on the validation made by _fix_id
+        # We rely on the validation made by _fix_id. This is not
+        # expected to change the value (as bkg_id is not None).
+        #
         return self._fix_id(bkg_id)
 
     def __setstate__(self, state):
@@ -336,6 +361,27 @@ class Session(sherpa.ui.utils.Session):
 
         self._energyfluxplot = sherpa.astro.plot.EnergyFluxHistogram()
         self._photonfluxplot = sherpa.astro.plot.PhotonFluxHistogram()
+
+        # Used to identify PHA datasets.
+        #
+        # These dictionaries are always cleared by set_data/bkg for
+        # the IdType value, and a few other commands
+        # (e.g. delete_data, delete_bkg, copy_data). Data is stored by
+        # the relevant load_pha/data/bkg commands after they call
+        # set_data/bkg.  This information is used by
+        # .serialize.save_all to re-create the relevant load_xxx
+        # command. At present this is restricted to PHA data but could
+        # be extended for the other types (e.g. tables, images).  The
+        # value type of "dict[str, Any]" could have better typing, but
+        # leave as this generic form for now.
+        #
+        # Note that the automatically-loaded ancillary data for PHA
+        # files (background, ARF, RMF) are included in this store so
+        # that save_all knows that these files do not need to be
+        # explicitly loaded.
+        #
+        self._load_data_store: dict[IdType, dict[str, Any]] = {}
+        self._load_bkg_store: dict[IdType, dict[IdType, dict[str, Any]]] = {}
 
         # This is a new dictionary of XSPEC module settings.  It
         # is meant only to be populated by the save function, so
@@ -533,7 +579,7 @@ class Session(sherpa.ui.utils.Session):
                 sherpa.astro.xspec.set_xsstate(self._xspec_state)
                 self._xspec_state = None
 
-    def _get_show_data(self, id: Optional[IdType] = None) -> str:
+    def _get_show_data(self, id: IdType | None = None) -> str:
         """Show the data"""
 
         if id is None:
@@ -591,8 +637,8 @@ class Session(sherpa.ui.utils.Session):
         return data_str
 
     def _get_show_bkg(self,
-                      id: Optional[IdType] = None,
-                      bkg_id: Optional[IdType] = None
+                      id: IdType | None = None,
+                      bkg_id: IdType | None = None
                       ) -> str:
         """Show the background"""
 
@@ -633,8 +679,8 @@ class Session(sherpa.ui.utils.Session):
         return data_str
 
     def _get_show_bkg_model(self,
-                            id: Optional[IdType] = None,
-                            bkg_id: Optional[IdType] = None
+                            id: IdType | None = None,
+                            bkg_id: IdType | None = None
                             ) -> str:
         """Show the background model"""
 
@@ -659,8 +705,8 @@ class Session(sherpa.ui.utils.Session):
         return model_str
 
     def _get_show_bkg_source(self,
-                             id: Optional[IdType] = None,
-                             bkg_id: Optional[IdType] = None
+                             id: IdType | None = None,
+                             bkg_id: IdType | None = None
                              ) -> str:
         """Show the background source"""
 
@@ -683,8 +729,8 @@ class Session(sherpa.ui.utils.Session):
         return model_str
 
     def show_bkg(self,
-                 id: Optional[IdType] = None,
-                 bkg_id: Optional[IdType] = None,
+                 id: IdType | None = None,
+                 bkg_id: IdType | None = None,
                  outfile=None,
                  clobber: bool = False
                  ) -> None:
@@ -730,8 +776,8 @@ class Session(sherpa.ui.utils.Session):
         send_to_pager(txt, outfile, clobber)
 
     def show_bkg_source(self,
-                        id: Optional[IdType] = None,
-                        bkg_id: Optional[IdType] = None,
+                        id: IdType | None = None,
+                        bkg_id: IdType | None = None,
                         outfile=None,
                         clobber: bool = False
                         ) -> None:
@@ -779,8 +825,8 @@ class Session(sherpa.ui.utils.Session):
         send_to_pager(txt, outfile, clobber)
 
     def show_bkg_model(self,
-                       id: Optional[IdType] = None,
-                       bkg_id: Optional[IdType] = None,
+                       id: IdType | None = None,
+                       bkg_id: IdType | None = None,
                        outfile=None,
                        clobber: bool = False
                        ) -> None:
@@ -829,7 +875,7 @@ class Session(sherpa.ui.utils.Session):
         send_to_pager(txt, outfile, clobber)
 
     def calc_bkg_stat(self,
-                      id: Optional[IdType] = None,
+                      id: IdType | None = None,
                       *otherids: IdType):
         """Calculate the fit statistic for a background data set.
 
@@ -992,22 +1038,83 @@ class Session(sherpa.ui.utils.Session):
         output.append(statinfo)
         return output
 
-
     ###########################################################################
     # Data
     ###########################################################################
 
+    def delete_data(self, id: IdType | None = None) -> None:
+        idval = self._fix_id(id)
+        super().delete_data(idval)
+
+        # Ensure the load-bkg/data stores are cleared.
+        #
+        with suppress(KeyError):
+            del self._load_bkg_store[idval]
+
+        with suppress(KeyError):
+            del self._load_data_store[idval]
+
+    delete_data.__doc__ = sherpa.ui.utils.Session.delete_data.__doc__
+
+    def set_data(self, id, data=None) -> None:
+        if data is None:
+            idval = self.get_default_id()
+            data = id
+        else:
+            idval = self._fix_id(id)
+
+        super().set_data(idval, data=data)
+
+        # Ensure the load-bkg/data stores are cleared.
+        #
+        with suppress(KeyError):
+            del self._load_bkg_store[idval]
+
+        with suppress(KeyError):
+            del self._load_data_store[idval]
+
+    set_data.__doc__ = sherpa.ui.utils.Session.set_data.__doc__
+
+    def copy_data(self, fromid: IdType, toid: IdType) -> None:
+        super().copy_data(fromid, toid)
+
+        # Copy over the load-data information if it exists, otherwise
+        # ensure it is cleared out.
+        #
+        try:
+            old = self._load_data_store[fromid]
+
+            # Copy the dict rather than share a reference.
+            #
+            self._load_data_store[toid] = {k: v for k, v in old.items()}
+            self._load_data_store[toid]["id"] = toid
+
+        except KeyError:
+            with suppress(KeyError):
+                del self._load_bkg_store[toid]
+
+            with suppress(KeyError):
+                del self._load_data_store[toid]
+
+    copy_data.__doc__ = sherpa.ui.utils.Session.copy_data.__doc__
+
     # DOC-NOTE: also in sherpa.utils
     def dataspace1d(self, start, stop, step=1, numbins=None,
-                    id: Optional[IdType] = None,
-                    bkg_id: Optional[IdType] = None,
+                    id: IdType | None = None,
+                    bkg_id: IdType | None = None,
                     dstype=sherpa.data.Data1DInt
                     ) -> None:
         """Create the independent axis for a 1D data set.
 
         Create an "empty" one-dimensional data set by defining the
         grid on which the points are defined (the independent axis).
-        The values are set to 0.
+        The values on the dependent axis are set to 0.
+
+        .. versionchanged:: 4.17.1
+           When creating a DataPHA data set, the start and stop values
+           are now used, and the step and numbins arguments must be
+           meaningful (if set). Previously it always started the
+           channel values at 1.
 
         Parameters
         ----------
@@ -1027,7 +1134,7 @@ class Session(sherpa.ui.utils.Session):
            `get_default_id`.
         bkg_id : int, str, or None, optional
            If set, the grid is for the background component of the
-           data set.
+           data set. This is only used when dstype is set to `DataPHA`.
         dstype : data class to use, optional
            What type of data is to be used. Supported values include
            `Data1DInt` (the default), `Data1D`, and `DataPHA`.
@@ -1041,9 +1148,14 @@ class Session(sherpa.ui.utils.Session):
 
         Notes
         -----
-        The meaning of the ``stop`` parameter depends on whether it is a
-        binned or unbinned data set (as set by the ``dstype``
+
+        The meaning of the ``stop`` parameter depends on whether it is
+        a binned or unbinned data set (as set by the ``dstype``
         parameter).
+
+        For DataPHA values, ``step`` and ``numbins`` should be left at
+        their default values, and only the ``start`` and ``stop``
+        values changed.
 
         Examples
         --------
@@ -1103,10 +1215,24 @@ class Session(sherpa.ui.utils.Session):
 
         is_pha = issubclass(dstype, DataPHA)
         if is_pha:
-            channel = np.arange(1, len(xlo) + 1, dtype=float)
-            args = [channel, y]
-            # kwargs['bin_lo'] = xlo
-            # kwargs['bin_hi'] = xhi
+            # Check that xlo is "sensible"
+            # - not empty (this has been checked for already)
+            # - values are consecutive
+            #   (could check step and numbins arguments above, but
+            #    easier to do this here)
+            # - values are integers
+            #
+            if not float(xlo[0]).is_integer():
+                raise DataErr("start must be an integer")
+
+            # Expect integer spacing; should this allow for numerical
+            # tolerances?
+            #
+            dx = np.diff(xlo, n=1)
+            if dx[0] != 1:
+                raise DataErr("channel spacing is not 1")
+
+            args = [xlo, y]
         elif dstype is not sherpa.data.Data1DInt:
             args = [xlo, y]
 
@@ -1124,7 +1250,7 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-NOTE: also in sherpa.utils
     def dataspace2d(self, dims,
-                    id: Optional[IdType] = None,
+                    id: IdType | None = None,
                     dstype=DataIMG) -> None:
         """Create the independent axis for a 2D data set.
 
@@ -1244,8 +1370,7 @@ class Session(sherpa.ui.utils.Session):
         try:
             return sherpa.astro.io.read_arrays(*args)
         except NotImplementedError:
-            # if the astro backend is not set, fall back on io module version.
-            return sherpa.io.read_arrays(*args)
+            return super().unpack_arrays(*args)
 
     # DOC-NOTE: also in sherpa.utils
     # DOC-TODO: rework the Data type notes section (also needed for
@@ -1301,7 +1426,6 @@ class Session(sherpa.ui.utils.Session):
         +------------+-----------------+--------------------+
         | DataPHA    | channel, counts | statistical error, |
         |            |                 | systematic error,  |
-        |            |                 | bin_lo, bin_hi,    |
         |            |                 | grouping, quality  |
         +------------+-----------------+--------------------+
         | DataIMG    | x0, x1, y       | shape,             |
@@ -1791,7 +1915,7 @@ class Session(sherpa.ui.utils.Session):
                     return self.unpack_ascii(filename, *args, **kwargs)
 
     def load_ascii_with_errors(self, id, filename=None,
-                               colkeys: Optional[Sequence[str]] = None,
+                               colkeys: Sequence[str] | None = None,
                                sep: str = ' ',
                                comment: str = '#',
                                func: Callable = np.average,
@@ -1916,8 +2040,10 @@ class Session(sherpa.ui.utils.Session):
         data.staterror = staterror
 
     def _load_data(self,
-                   id: Optional[IdType],
-                   datasets: Union[Data, Sequence[Data]]
+                   id: IdType | None,
+                   datasets: Data | Sequence[Data],
+                   filename: str,
+                   kwargs: dict[str, Any]
                    ) -> None:
         """Load one or more datasets.
 
@@ -1935,11 +2061,74 @@ class Session(sherpa.ui.utils.Session):
         datasets : Data instance or iterable of Data instances
            The data to load, either as a single item or, for
            multiple-dataset files, an iterable of them.
+        filename : str
+           The name of the file used to load the data (only used
+           when datasets is a sequence, which implies a PHA2 file).
+        kwargs : dict
+           The keyword arguments used in the load call (only used
+           for PHA2 data).
 
         """
 
+        if id is None:
+            idval = self.get_default_id()
+        else:
+            idval = self._fix_id(id)
+
+        def mk_pha_store(data: DataPHA) -> dict[str, Any]:
+            """The basic storage information for a PHA file."""
+
+            store = {"id": idval,
+                     "filename": filename,
+                     "kwargs": kwargs}
+
+            # What files were automatically loaded? Track the
+            # identifier and file name in case the user loads
+            # something different. If the code tracks the load
+            # commands then this logic could be removed.
+            #
+            # The responses can be None, so strip them out.
+            #
+            store["arf_ids"] = {}
+            store["rmf_ids"] = {}
+            for resp_id in data.response_ids:
+                arf, rmf = data.get_response(resp_id)
+                if arf is not None:
+                    store["arf_ids"][resp_id] = arf.name
+                if rmf is not None:
+                    store["rmf_ids"][resp_id] = rmf.name
+
+            store["bkg_ids"] = {
+                bkg_id: data.get_background(bkg_id).name
+                for bkg_id in data.background_ids
+            }
+
+            # The backgrounds can have responses.
+            #
+            store["bkg_arf_ids"] = {}
+            store["bkg_rmf_ids"] = {}
+            for bkg_id in data.background_ids:
+                bkg = data.get_background(bkg_id)
+                bkg_arfs = {}
+                bkg_rmfs = {}
+                for resp_id in bkg.response_ids:
+                    barf, brmf = bkg.get_response(resp_id)
+                    if barf is not None:
+                        bkg_arfs[resp_id] = barf.name
+                    if brmf is not None:
+                        bkg_rmfs[resp_id] = brmf.name
+
+                store["bkg_arf_ids"][bkg_id] = bkg_arfs
+                store["bkg_rmf_ids"][bkg_id] = bkg_rmfs
+
+            return store
+
         if not np.iterable(datasets):
-            self.set_data(id, datasets)
+            # set_data clears _load_data_store
+            self.set_data(idval, datasets)
+            if isinstance(datasets, DataPHA):
+                self._load_data_store[idval] = mk_pha_store(datasets)
+
             return
 
         # One issue with the following is that if there's
@@ -1947,20 +2136,26 @@ class Session(sherpa.ui.utils.Session):
         # output will be "foo1" rather than "foo" (when
         # id="foo").  DJB thinks we can live with this.
         #
-        if id is None:
-            id = self.get_default_id()
-
         num = len(datasets)
         ids = []
         for ctr, data in enumerate(datasets):
             try:
-                idval = id + ctr
+                id_ = idval + ctr
             except TypeError:
                 # id is assumed to be a string
-                idval = id + str(ctr + 1)
+                id_ = idval + str(ctr + 1)
 
-            self.set_data(idval, data)
-            ids.append(idval)
+            self.set_data(id_, data)
+            ids.append(id_)
+
+            store = mk_pha_store(data)
+
+            # Note that since ids is a mutable argument, the final
+            # value stored in idvals will list all related
+            # identifiers.
+            #
+            store["idvals"] = ids
+            self._load_data_store[id_] = store
 
         if num > 1:
             info("Multiple data sets have been input: %s-%s",
@@ -2043,7 +2238,7 @@ class Session(sherpa.ui.utils.Session):
             id, filename = filename, id
 
         datasets = self.unpack_data(filename, *args, **kwargs)
-        self._load_data(id, datasets)
+        self._load_data(id, datasets, filename=filename, kwargs=kwargs)
 
     def unpack_image(self, arg, coord='logical',
                      dstype=DataIMG):
@@ -2221,11 +2416,11 @@ class Session(sherpa.ui.utils.Session):
         >>> pha = unpack_pha(hdus)
 
         """
-        use_errors = sherpa.utils.bool_cast(use_errors)
-        return sherpa.astro.io.read_pha(arg, use_errors)
+        use_errors = bool_cast(use_errors)
+        return sherpa.astro.io.read_pha(arg, use_errors=use_errors)
 
     # DOC-TODO: what does this return when given a PHA2 file?
-    def unpack_bkg(self, arg, use_errors=False):
+    def unpack_bkg(self, arg, use_errors: bool = False):
         """Create a PHA data structure for a background data set.
 
         Any instrument information referenced in the header of the PHA
@@ -2273,12 +2468,13 @@ class Session(sherpa.ui.utils.Session):
         >>> pha = unpack_pha(hdus)
 
         """
-        use_errors = sherpa.utils.bool_cast(use_errors)
-        return sherpa.astro.io.read_pha(arg, use_errors, True)
+        use_errors = bool_cast(use_errors)
+        return sherpa.astro.io.read_pha(arg, use_errors=use_errors,
+                                        use_background=True)
 
     # DOC-TODO: how best to include datastack support?
     def load_pha(self, id, arg=None,
-                 use_errors=False) -> None:
+                 use_errors: bool = False) -> None:
         """Load a PHA data set.
 
         This will load the PHA data and any related information, such
@@ -2432,14 +2628,24 @@ class Session(sherpa.ui.utils.Session):
 
         """
         if arg is None:
-            id, arg = arg, id
+            idval = self.get_default_id()
+            arg = id
+        else:
+            idval = self._fix_id(id)
 
         phasets = self.unpack_pha(arg, use_errors)
-        self._load_data(id, phasets)
+
+        # Only store the use_errors call if set (i.e. not the default).
+        #
+        kwargs = {}
+        if use_errors:
+            kwargs["use_errors"] = True
+
+        self._load_data(idval, phasets, filename=arg, kwargs=kwargs)
 
     def _get_pha_data(self,
-                      id: Optional[IdType],
-                      bkg_id: Optional[IdType] = None
+                      id: IdType | None,
+                      bkg_id: IdType | None = None
                       ) -> DataPHA:
         """Ensure the dataset is a PHA.
 
@@ -2473,9 +2679,9 @@ class Session(sherpa.ui.utils.Session):
                             f'in PHA data set {idval} has not been set')
 
     def _get_data_or_bkg(self,
-                         id: Optional[IdType],
-                         bkg_id: Optional[IdType] = None
-                         ) -> sherpa.data.Data:
+                         id: IdType | None,
+                         bkg_id: IdType | None = None
+                         ) -> Data:
         """Return the given dataset (may be a background).
 
         Unlike _get_pha_data it does not force the data to
@@ -2500,7 +2706,7 @@ class Session(sherpa.ui.utils.Session):
 
         return self.get_bkg(id, bkg_id)
 
-    def _get_img_data(self, id: Optional[IdType]) -> DataIMG:
+    def _get_img_data(self, id: IdType | None) -> DataIMG:
         """Ensure the dataset is an image"""
         idval = self._fix_id(id)
         data = self.get_data(idval)
@@ -2531,7 +2737,7 @@ class Session(sherpa.ui.utils.Session):
     # DOC-TODO: does ncols make sense here? (have removed for now)
     #
     def load_filter(self, id, filename=None,
-                    bkg_id: Optional[IdType] = None,
+                    bkg_id: IdType | None = None,
                     ignore=False, ncols=2,
                     *args, **kwargs) -> None:
         # pylint: disable=W1113
@@ -2615,7 +2821,7 @@ class Session(sherpa.ui.utils.Session):
     # talks about 2 cols, but experimentation suggests 1 col.
     #
     def load_grouping(self, id, filename=None,
-                      bkg_id: Optional[IdType] = None,
+                      bkg_id: IdType | None = None,
                       *args, **kwargs) -> None:
         # pylint: disable=W1113
         """Load the grouping scheme from a file and add to a PHA data set.
@@ -2704,7 +2910,7 @@ class Session(sherpa.ui.utils.Session):
         self.set_grouping(id, grouping, bkg_id=bkg_id)
 
     def load_quality(self, id, filename=None,
-                     bkg_id: Optional[IdType] = None,
+                     bkg_id: IdType | None = None,
                      *args, **kwargs) -> None:
         # pylint: disable=W1113
         """Load the quality array from a file and add to a PHA data set.
@@ -2783,7 +2989,7 @@ class Session(sherpa.ui.utils.Session):
         self.set_quality(id, mdata[1], bkg_id=bkg_id)
 
     def set_filter(self, id, val=None,
-                   bkg_id: Optional[IdType] = None,
+                   bkg_id: IdType | None = None,
                    ignore=False
                    ) -> None:
         """Set the filter array of a data set.
@@ -2841,7 +3047,7 @@ class Session(sherpa.ui.utils.Session):
     # DOC-NOTE: also in sherpa.utils
     # DOC-TODO: does ncols make sense here? (have removed for now)
     def load_staterror(self, id, filename=None,
-                       bkg_id: Optional[IdType] = None,
+                       bkg_id: IdType | None = None,
                        *args, **kwargs) -> None:
         # pylint: disable=W1113
         """Load the statistical errors from a file.
@@ -2928,7 +3134,7 @@ class Session(sherpa.ui.utils.Session):
     # DOC-NOTE: also in sherpa.utils
     # DOC-NOTE: is ncols really 2 here? Does it make sense?
     def load_syserror(self, id, filename=None,
-                      bkg_id: Optional[IdType] = None,
+                      bkg_id: IdType | None = None,
                       *args, **kwargs) -> None:
         # pylint: disable=W1113
         """Load the systematic errors from a file.
@@ -3014,7 +3220,7 @@ class Session(sherpa.ui.utils.Session):
 
     # also in sherpa.utils
     def set_dep(self, id, val=None,
-                bkg_id: Optional[IdType] = None
+                bkg_id: IdType | None = None
                 ) -> None:
         """Set the dependent axis of a data set.
 
@@ -3072,7 +3278,7 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-NOTE: also in sherpa.utils
     def set_staterror(self, id, val=None, fractional= False,
-                      bkg_id: Optional[IdType] = None
+                      bkg_id: IdType | None = None
                       ) -> None:
         """Set the statistical errors on the dependent axis of a data set.
 
@@ -3136,7 +3342,7 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-NOTE: also in sherpa.utils
     def set_syserror(self, id, val=None, fractional=False,
-                     bkg_id: Optional[IdType] = None
+                     bkg_id: IdType | None = None
                      ) -> None:
         """Set the systematic errors on the dependent axis of a data set.
 
@@ -3196,7 +3402,7 @@ class Session(sherpa.ui.utils.Session):
         sherpa.ui.utils.set_error(d, "syserror", val, fractional=fractional)
 
     def set_exposure(self, id, exptime=None,
-                     bkg_id: Optional[IdType] = None
+                     bkg_id: IdType | None = None
                      ) -> None:
         """Change the exposure time of a PHA data set.
 
@@ -3263,7 +3469,7 @@ class Session(sherpa.ui.utils.Session):
         d.exposure = exptime
 
     def set_backscal(self, id, backscale=None,
-                     bkg_id: Optional[IdType] = None
+                     bkg_id: IdType | None = None
                      ) -> None:
         """Change the area scaling of a PHA data set.
 
@@ -3314,7 +3520,7 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-TODO: the description needs improving.
     def set_areascal(self, id, area=None,
-                     bkg_id: Optional[IdType] = None
+                     bkg_id: IdType | None = None
                      ) -> None:
         """Change the fractional area factor of a PHA data set.
 
@@ -3365,9 +3571,9 @@ class Session(sherpa.ui.utils.Session):
     #           the bkg_id parameter.
     #
     def get_staterror(self,
-                      id: Optional[IdType] = None,
+                      id: IdType | None = None,
                       filter=False,
-                      bkg_id: Optional[IdType] = None
+                      bkg_id: IdType | None = None
                       ):
         """Return the statistical error on the dependent axis of a data set.
 
@@ -3456,9 +3662,9 @@ class Session(sherpa.ui.utils.Session):
     #           the bkg_id parameter.
     #
     def get_syserror(self,
-                     id: Optional[IdType] = None,
+                     id: IdType | None = None,
                      filter=False,
-                     bkg_id: Optional[IdType] = None
+                     bkg_id: IdType | None = None
                      ):
         """Return the systematic error on the dependent axis of a data set.
 
@@ -3536,9 +3742,9 @@ class Session(sherpa.ui.utils.Session):
     #           the bkg_id parameter.
     #
     def get_error(self,
-                  id: Optional[IdType] = None,
+                  id: IdType | None = None,
                   filter=False,
-                  bkg_id: Optional[IdType] = None
+                  bkg_id: IdType | None = None
                   ):
         """Return the errors on the dependent axis of a data set.
 
@@ -3616,14 +3822,13 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-NOTE: also in sherpa.utils
     def get_indep(self,
-                  id: Optional[IdType] = None,
+                  id: IdType | None = None,
                   filter=False,
-                  bkg_id: Optional[IdType] = None):
+                  bkg_id: IdType | None = None):
         """Return the independent axes of a data set.
 
         This function returns the coordinates of each point, or pixel,
-        in the data set. The `get_axes` function may be be preferred
-        in some situations.
+        in the data set.
 
         Parameters
         ----------
@@ -3656,7 +3861,6 @@ class Session(sherpa.ui.utils.Session):
 
         See Also
         --------
-        get_axes : Return information about the independent axes of a data set.
         get_dep : Return the dependent axis of a data set.
         list_data_ids : List the identifiers for the loaded data sets.
         set_coord : Set the coordinate system to use for image analysis.
@@ -3665,9 +3869,7 @@ class Session(sherpa.ui.utils.Session):
         -----
         For a two-dimensional image, with size n by m pixels, the
         `get_dep` function will return two arrays, each of size n * m,
-        which contain the coordinate of the center of each pixel. The
-        `get_axes` function will instead return the coordinates of
-        each axis separately, i.e. arrays of size n and m.
+        which contain the coordinate of the center of each pixel.
 
         Examples
         --------
@@ -3729,109 +3931,12 @@ class Session(sherpa.ui.utils.Session):
         d = self._get_data_or_bkg(id, bkg_id)
         return d.get_indep(filter=filter)
 
-    def get_axes(self,
-                 id: Optional[IdType] = None,
-                 bkg_id: Optional[IdType] = None):
-        """Return information about the independent axes of a data set.
-
-        This function returns the coordinates of each point, or pixel,
-        in the data set. The `get_indep` function may be be preferred
-        in some situations.
-
-        Parameters
-        ----------
-        id : int, str, or None, optional
-           The identifier for the data set to use. If not given then
-           the default identifier is used, as returned by
-           `get_default_id`.
-        bkg_id : int, str, or None, optional
-           Set if the values returned should be from the given
-           background component, instead of the source data set.
-
-        Returns
-        -------
-        axis : tuple of arrays
-           The independent axis values. The differences to `get_dep`
-           that this represents the "alternate grid" for the axis. For
-           PHA data, this is the energy grid (E_MIN and E_MAX). For
-           image data it is an array for each axis, of the length of
-           the axis, using the current coordinate system for the data
-           set.
-
-        Raises
-        ------
-        sherpa.utils.err.IdentifierErr
-           If the data set does not exist.
-
-        See Also
-        --------
-        get_indep : Return the independent axis of a data set.
-        list_data_ids : List the identifiers for the loaded data sets.
-
-        Examples
-        --------
-
-        For 1D data sets, the "alternate" view is the same as the
-        independent axis:
-
-        >>> load_arrays(1, [10, 15, 19], [4, 5, 9], Data1D)
-        >>> get_indep()
-        array([10, 15, 19])
-        >>> get_axes()
-        array([10, 15, 19])
-
-        For a PHA data set, the approximate energy grid of the
-        channels is returned (this is determined by the EBOUNDS
-        extension of the RMF).
-
-        >>> load_pha('core', 'src.pi')
-        read ARF file src.arf
-        read RMF file src.rmf
-        read background file src_bkg.pi
-        >>> (chans,) = get_indep()
-        >>> (elo, ehi) = get_axes()
-        >>> chans[0:5]
-        array([ 1.,  2.,  3.,  4.,  5.])
-        >>> elo[0:5]
-        array([ 0.0073,  0.0146,  0.0292,  0.0438,  0.0584])
-        >>> ehi[0:5]
-        array([ 0.0146,  0.0292,  0.0438,  0.0584,  0.073 ])
-
-        The image has 101 columns by 108 rows. The `get_indep`
-        function returns one-dimensional arrays, for the full dataset,
-        whereas `get_axes` returns values for the individual axis:
-
-        >>> load_image('img', 'img.fits')
-        >>> get_data('img').shape
-        (108, 101)
-        >>> set_coord('img', 'physical')
-        >>> (x0, x1) = get_indep('img')
-        >>> (a0, a1) = get_axes('img')
-        >>> (x0.size, x1.size)
-        (10908, 10908)
-        >>> (a0.size, a1.size)
-        (101, 108)
-        >>> np.all(x0[:101] == a0)
-        True
-        >>> np.all(x1[::101] == a1)
-        True
-
-        """
-
-        d = self._get_data_or_bkg(id, bkg_id)
-        if isinstance(d, DataPHA):
-            return d._get_ebins(group=False)
-
-        if isinstance(d, (Data2D, DataIMG)):
-            return d.get_axes()
-
-        return d.get_indep()
 
     # DOC-NOTE: also in sherpa.utils
     def get_dep(self,
-                id: Optional[IdType] = None,
+                id: IdType | None = None,
                 filter=False,
-                bkg_id: Optional[IdType] = None):
+                bkg_id: IdType | None = None):
         """Return the dependent axis of a data set.
 
         This function returns the data values (the dependent axis)
@@ -3929,9 +4034,9 @@ class Session(sherpa.ui.utils.Session):
     get_counts = get_dep
 
     def get_rate(self,
-                 id: Optional[IdType] = None,
+                 id: IdType | None = None,
                  filter=False,
-                 bkg_id: Optional[IdType] = None):
+                 bkg_id: IdType | None = None):
         """Return the count rate of a PHA data set.
 
         Return an array of count-rate values for each bin in the
@@ -4032,9 +4137,9 @@ class Session(sherpa.ui.utils.Session):
     # DOC-TODO: how to get the corresponding x bins for this data?
     # i.e. what are the X values for these points
     def get_specresp(self,
-                     id: Optional[IdType] = None,
+                     id: IdType | None = None,
                      filter=False,
-                     bkg_id: Optional[IdType] = None):
+                     bkg_id: IdType | None = None):
         """Return the effective area values for a PHA data set.
 
         Parameters
@@ -4073,8 +4178,8 @@ class Session(sherpa.ui.utils.Session):
         return d.get_specresp(filter)
 
     def get_exposure(self,
-                     id: Optional[IdType] = None,
-                     bkg_id: Optional[IdType] = None):
+                     id: IdType | None = None,
+                     bkg_id: IdType | None = None):
         """Return the exposure time of a PHA data set.
 
         The exposure time of a PHA data set is taken from the
@@ -4125,8 +4230,8 @@ class Session(sherpa.ui.utils.Session):
         return d.exposure
 
     def get_backscal(self,
-                     id: Optional[IdType] = None,
-                     bkg_id: Optional[IdType] = None):
+                     id: IdType | None = None,
+                     bkg_id: IdType | None = None):
         """Return the BACKSCAL scaling of a PHA data set.
 
         Return the BACKSCAL setting for the source or background
@@ -4165,11 +4270,6 @@ class Session(sherpa.ui.utils.Session):
         only the ratio of source and background BACKSCAL values is
         used. It can be a scalar or be an array.
 
-        References
-        ----------
-
-        `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
-
         Examples
         --------
 
@@ -4184,7 +4284,7 @@ class Session(sherpa.ui.utils.Session):
         return d.backscal
 
     def get_bkg_scale(self,
-                      id: Optional[IdType] = None,
+                      id: IdType | None = None,
                       bkg_id: IdType = 1,
                       units='counts', group=True, filter=False):
         """Return the background scaling factor for a background data set.
@@ -4282,8 +4382,8 @@ class Session(sherpa.ui.utils.Session):
         return scale
 
     def get_areascal(self,
-                     id: Optional[IdType] = None,
-                     bkg_id: Optional[IdType] = None):
+                     id: IdType | None = None,
+                     bkg_id: IdType | None = None):
         """Return the fractional area factor of a PHA data set.
 
         Return the AREASCAL setting for the source or background
@@ -4315,12 +4415,6 @@ class Session(sherpa.ui.utils.Session):
         The fractional area scale is normally set to 1, with the ARF used
         to scale the model.
 
-        References
-        ----------
-
-        `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
-
-
         Examples
         --------
 
@@ -4339,7 +4433,7 @@ class Session(sherpa.ui.utils.Session):
         return d.areascal
 
     def _save_type(self, objtype, id, filename,
-                   bkg_id: Optional[IdType] = None,
+                   bkg_id: IdType | None = None,
                    **kwargs) -> None:
         if filename is None:
             id, filename = filename, id
@@ -4482,14 +4576,14 @@ class Session(sherpa.ui.utils.Session):
         ...             ascii=False, clobber=True)
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
-        ascii = sherpa.utils.bool_cast(ascii)
+        clobber = bool_cast(clobber)
+        ascii = bool_cast(ascii)
         sherpa.astro.io.write_arrays(filename, args, fields=fields,
                                      ascii=ascii, clobber=clobber)
 
     # DOC-NOTE: also in sherpa.utils with a different API
     def save_source(self, id, filename=None,
-                    bkg_id: Optional[IdType] = None,
+                    bkg_id: IdType | None = None,
                     ascii=False, clobber=False
                     ) -> None:
         """Save the model values to a file.
@@ -4568,14 +4662,14 @@ class Session(sherpa.ui.utils.Session):
         >>> save_source('img', 'model.img')
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
-        ascii = sherpa.utils.bool_cast(ascii)
+        clobber = bool_cast(clobber)
+        ascii = bool_cast(ascii)
         self._save_type('source', id, filename, ascii=ascii, clobber=clobber,
                         bkg_id=bkg_id)
 
     # DOC-NOTE: also in sherpa.utils with a different API
     def save_model(self, id, filename=None,
-                   bkg_id: Optional[IdType] = None,
+                   bkg_id: IdType | None = None,
                    ascii=False, clobber=False
                    ) -> None:
         """Save the model values to a file.
@@ -4653,14 +4747,14 @@ class Session(sherpa.ui.utils.Session):
         >>> save_model('img', 'model.img')
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
-        ascii = sherpa.utils.bool_cast(ascii)
+        clobber = bool_cast(clobber)
+        ascii = bool_cast(ascii)
         self._save_type('model', id, filename, ascii=ascii, clobber=clobber,
                         bkg_id=bkg_id)
 
     # DOC-NOTE: also in sherpa.utils with a different API
     def save_resid(self, id, filename=None,
-                   bkg_id: Optional[IdType] = None,
+                   bkg_id: IdType | None = None,
                    ascii=False, clobber=False
                    ) -> None:
         """Save the residuals (data-model) to a file.
@@ -4727,14 +4821,14 @@ class Session(sherpa.ui.utils.Session):
         >>> save_resid('jet', "resid.dat", ascii=True)
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
-        ascii = sherpa.utils.bool_cast(ascii)
+        clobber = bool_cast(clobber)
+        ascii = bool_cast(ascii)
         self._save_type('resid', id, filename, ascii=ascii, clobber=clobber,
                         bkg_id=bkg_id)
 
     # DOC-NOTE: also in sherpa.utils with a different API
     def save_delchi(self, id, filename=None,
-                    bkg_id: Optional[IdType] = None,
+                    bkg_id: IdType | None = None,
                     ascii=True, clobber=False
                     ) -> None:
         """Save the ratio of residuals (data-model) to error to a file.
@@ -4801,14 +4895,14 @@ class Session(sherpa.ui.utils.Session):
         >>> save_delchi('jet', "delchi.fits", ascii=False)
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
-        ascii = sherpa.utils.bool_cast(ascii)
+        clobber = bool_cast(clobber)
+        ascii = bool_cast(ascii)
         self._save_type('delchi', id, filename, ascii=ascii, clobber=clobber,
                         bkg_id=bkg_id)
 
     # DOC-NOTE: also in sherpa.utils with a different interface
     def save_filter(self, id, filename=None,
-                    bkg_id: Optional[IdType] = None,
+                    bkg_id: IdType | None = None,
                     ascii=True, clobber=False
                     ) -> None:
         """Save the filter array to a file.
@@ -4872,8 +4966,8 @@ class Session(sherpa.ui.utils.Session):
         >>> save_filter('src', 'filter.fits', ascii=False)
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
-        ascii = sherpa.utils.bool_cast(ascii)
+        clobber = bool_cast(clobber)
+        ascii = bool_cast(ascii)
         if filename is None:
             id, filename = filename, id
 
@@ -4903,7 +4997,7 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-NOTE: also in sherpa.utils with a different interface
     def save_staterror(self, id, filename=None,
-                       bkg_id: Optional[IdType] = None,
+                       bkg_id: IdType | None = None,
                        ascii=True, clobber=False
                        ) -> None:
         """Save the statistical errors to a file.
@@ -4982,7 +5076,7 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-NOTE: also in sherpa.utils with a different interface
     def save_syserror(self, id, filename=None,
-                      bkg_id: Optional[IdType] = None,
+                      bkg_id: IdType | None = None,
                       ascii=True, clobber=False
                       ) -> None:
         """Save the systematic errors to a file.
@@ -5059,7 +5153,7 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-NOTE: also in sherpa.utils with a different interface
     def save_error(self, id, filename=None,
-                   bkg_id: Optional[IdType] = None,
+                   bkg_id: IdType | None = None,
                    ascii=True, clobber=False
                    ) -> None:
         """Save the errors to a file.
@@ -5142,7 +5236,7 @@ class Session(sherpa.ui.utils.Session):
                        self.get_error, 'ERR')
 
     def save_pha(self, id, filename=None,
-                 bkg_id: Optional[IdType] = None,
+                 bkg_id: IdType | None = None,
                  ascii=False, clobber=False
                  ) -> None:
         """Save a PHA data set to a file.
@@ -5209,8 +5303,8 @@ class Session(sherpa.ui.utils.Session):
         >>> save_pha('pi.dat', ascii=True)
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
-        ascii = sherpa.utils.bool_cast(ascii)
+        clobber = bool_cast(clobber)
+        ascii = bool_cast(ascii)
         if filename is None:
             id, filename = filename, id
         _check_str_type(filename, 'filename')
@@ -5226,7 +5320,7 @@ class Session(sherpa.ui.utils.Session):
     #
     def save_arf(self, id, filename=None,
                  resp_id=None,
-                 bkg_id: Optional[IdType] = None,
+                 bkg_id: IdType | None = None,
                  ascii=False, clobber=False
                  ) -> None:
         """Save an ARF data set to a file.
@@ -5298,8 +5392,8 @@ class Session(sherpa.ui.utils.Session):
         >>> save_arf('pi.arf', ascii=True)
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
-        ascii = sherpa.utils.bool_cast(ascii)
+        clobber = bool_cast(clobber)
+        ascii = bool_cast(ascii)
         if filename is None:
             id, filename = filename, id
         _check_str_type(filename, 'filename')
@@ -5326,7 +5420,7 @@ class Session(sherpa.ui.utils.Session):
     #
     def save_rmf(self, id, filename=None,
                  resp_id=None,
-                 bkg_id: Optional[IdType] = None,
+                 bkg_id: IdType | None = None,
                  clobber=False
                  ) -> None:
         """Save an RMF data set to a file.
@@ -5389,7 +5483,7 @@ class Session(sherpa.ui.utils.Session):
         >>> save_rmf('jet', 'out.rmf', clobber=True)
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
+        clobber = bool_cast(clobber)
         if filename is None:
             id, filename = filename, id
         _check_str_type(filename, 'filename')
@@ -5409,7 +5503,7 @@ class Session(sherpa.ui.utils.Session):
         sherpa.astro.io.write_rmf(filename, rmf, clobber=clobber)
 
     def save_grouping(self, id, filename=None,
-                      bkg_id: Optional[IdType] = None,
+                      bkg_id: IdType | None = None,
                       ascii=True, clobber=False
                       ) -> None:
         """Save the grouping scheme to a file.
@@ -5478,8 +5572,8 @@ class Session(sherpa.ui.utils.Session):
         >>> save_grouping('jet', 'grp.fits', ascii=False, clobber=True)
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
-        ascii = sherpa.utils.bool_cast(ascii)
+        clobber = bool_cast(clobber)
+        ascii = bool_cast(ascii)
         if filename is None:
             id, filename = filename, id
         _check_str_type(filename, 'filename')
@@ -5494,7 +5588,7 @@ class Session(sherpa.ui.utils.Session):
                                      clobber=clobber)
 
     def save_quality(self, id, filename=None,
-                     bkg_id: Optional[IdType] = None,
+                     bkg_id: IdType | None = None,
                      ascii=True, clobber=False
                      ) -> None:
         """Save the quality array to a file.
@@ -5563,8 +5657,8 @@ class Session(sherpa.ui.utils.Session):
         >>> save_quality('jet', 'qual.fits', ascii=False, clobber=True)
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
-        ascii = sherpa.utils.bool_cast(ascii)
+        clobber = bool_cast(clobber)
+        ascii = bool_cast(ascii)
         if filename is None:
             id, filename = filename, id
         _check_str_type(filename, 'filename')
@@ -5579,7 +5673,6 @@ class Session(sherpa.ui.utils.Session):
                                      clobber=clobber)
 
     # DOC-TODO: setting ascii=True is not supported for crates
-    # and in pyfits it seems to just be a 1D array (needs thinking about)
     def save_image(self, id, filename=None, ascii=False,
                    clobber=False) -> None:
         """Save the pixel values of a 2D data set to a file.
@@ -5639,8 +5732,8 @@ class Session(sherpa.ui.utils.Session):
         >>> save_image('jet', 'jet.img', clobber=True)
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
-        ascii = sherpa.utils.bool_cast(ascii)
+        clobber = bool_cast(clobber)
+        ascii = bool_cast(ascii)
         if filename is None:
             id, filename = filename, id
         _check_str_type(filename, 'filename')
@@ -5709,8 +5802,8 @@ class Session(sherpa.ui.utils.Session):
         >>> save_table('jet', 'jet.dat', ascii=True, clobber=True)
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
-        ascii = sherpa.utils.bool_cast(ascii)
+        clobber = bool_cast(clobber)
+        ascii = bool_cast(ascii)
         if filename is None:
             id, filename = filename, id
         _check_str_type(filename, 'filename')
@@ -5720,7 +5813,7 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-NOTE: also in sherpa.utils
     def save_data(self, id, filename=None,
-                  bkg_id: Optional[IdType] = None,
+                  bkg_id: IdType | None = None,
                   ascii=True, clobber=False
                   ) -> None:
         """Save the data to a file.
@@ -5792,8 +5885,8 @@ class Session(sherpa.ui.utils.Session):
         >>> save_data('rprof', 'prof.fits', clobber=True, ascii=True)
 
         """
-        clobber = sherpa.utils.bool_cast(clobber)
-        ascii = sherpa.utils.bool_cast(ascii)
+        clobber = bool_cast(clobber)
+        ascii = bool_cast(ascii)
         if filename is None:
             id, filename = filename, id
 
@@ -5820,7 +5913,7 @@ class Session(sherpa.ui.utils.Session):
                     sherpa.io.write_data(filename, d, clobber=clobber)
 
     # TODO: could add bkg_id parameter
-    def pack_pha(self, id: Optional[IdType] = None):
+    def pack_pha(self, id: IdType | None = None):
         """Convert a PHA data set into a file structure.
 
         Parameters
@@ -5848,7 +5941,7 @@ class Session(sherpa.ui.utils.Session):
         """
         return sherpa.astro.io.pack_pha(self._get_pha_data(id))
 
-    def pack_image(self, id: Optional[IdType] = None):
+    def pack_image(self, id: IdType | None = None):
         """Convert a data set into an image structure.
 
         Parameters
@@ -5871,7 +5964,7 @@ class Session(sherpa.ui.utils.Session):
         """
         return sherpa.astro.io.pack_image(self.get_data(id))
 
-    def pack_table(self, id: Optional[IdType] = None):
+    def pack_table(self, id: IdType | None = None):
         """Convert a data set into a table structure.
 
         Parameters
@@ -6021,9 +6114,9 @@ class Session(sherpa.ui.utils.Session):
                                     name=name)
 
     def get_arf(self,
-                id: Optional[IdType] = None,
-                resp_id: Optional[IdType] = None,
-                bkg_id: Optional[IdType] = None):
+                id: IdType | None = None,
+                resp_id: IdType | None = None,
+                bkg_id: IdType | None = None):
         """Return the ARF associated with a PHA data set.
 
         Parameters
@@ -6100,8 +6193,8 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-TODO: add an example of a grating/multiple response
     def set_arf(self, id, arf=None,
-                resp_id: Optional[IdType] = None,
-                bkg_id: Optional[IdType] = None
+                resp_id: IdType | None = None,
+                bkg_id: IdType | None = None
                 ) -> None:
         """Set the ARF for use by a PHA data set.
 
@@ -6235,8 +6328,8 @@ class Session(sherpa.ui.utils.Session):
     # DOC-TODO: add an example of a grating/multiple response
     # DOC-TODO: how to describe I/O backend support?
     def load_arf(self, id, arg=None,
-                 resp_id: Optional[IdType] = None,
-                 bkg_id: Optional[IdType] = None
+                 resp_id: IdType | None = None,
+                 bkg_id: IdType | None = None
                  ) -> None:
         """Load an ARF from a file and add it to a PHA data set.
 
@@ -6317,7 +6410,7 @@ class Session(sherpa.ui.utils.Session):
         self.set_arf(id, self.unpack_arf(arg), resp_id, bkg_id)
 
     def get_bkg_arf(self,
-                    id: Optional[IdType] = None):
+                    id: IdType | None = None):
         """Return the background ARF associated with a PHA data set.
 
         This is for the case when there is only one background
@@ -6504,9 +6597,9 @@ class Session(sherpa.ui.utils.Session):
             self.load_arf(id, filename, resp_id)
 
     def get_rmf(self,
-                id: Optional[IdType] = None,
-                resp_id: Optional[IdType] = None,
-                bkg_id: Optional[IdType] = None):
+                id: IdType | None = None,
+                resp_id: IdType | None = None,
+                bkg_id: IdType | None = None):
         """Return the RMF associated with a PHA data set.
 
         Parameters
@@ -6578,8 +6671,8 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-TODO: add an example of a grating/multiple response
     def set_rmf(self, id, rmf=None,
-                resp_id: Optional[IdType] = None,
-                bkg_id: Optional[IdType] = None
+                resp_id: IdType | None = None,
+                bkg_id: IdType | None = None
                 ) -> None:
         """Set the RMF for use by a PHA data set.
 
@@ -6718,8 +6811,8 @@ class Session(sherpa.ui.utils.Session):
     # DOC-TODO: add an example of a grating/multiple response
     # DOC-TODO: how to describe I/O backend support?
     def load_rmf(self, id, arg=None,
-                 resp_id: Optional[IdType] = None,
-                 bkg_id: Optional[IdType] = None
+                 resp_id: IdType | None = None,
+                 bkg_id: IdType | None = None
                  ) -> None:
         """Load a RMF from a file and add it to a PHA data set.
 
@@ -6805,7 +6898,7 @@ class Session(sherpa.ui.utils.Session):
         self.set_rmf(id, self.unpack_rmf(arg), resp_id, bkg_id)
 
     def get_bkg_rmf(self,
-                    id: Optional[IdType] = None):
+                    id: IdType | None = None):
         """Return the background RMF associated with a PHA data set.
 
         This is for the case when there is only one background
@@ -6902,7 +6995,7 @@ class Session(sherpa.ui.utils.Session):
         Set 'core_bkg.rmf' as the RMF for the background of data set
         'core':
 
-        >>> load_bkg_arf('core', 'core_bkg.rmf')
+        >>> load_bkg_rmf('core', 'core_bkg.rmf')
 
         """
         if arg is None:
@@ -6987,8 +7080,8 @@ class Session(sherpa.ui.utils.Session):
             self.load_rmf(id, filename, resp_id)
 
     def get_bkg(self,
-                id: Optional[IdType] = None,
-                bkg_id: Optional[IdType] = None
+                id: IdType | None = None,
+                bkg_id: IdType | None = None
                 ) -> DataPHA:
         """Return the background for a PHA data set.
 
@@ -7041,7 +7134,7 @@ class Session(sherpa.ui.utils.Session):
         return bkg
 
     def set_bkg(self, id, bkg=None,
-                bkg_id: Optional[IdType] = None
+                bkg_id: IdType | None = None
                 ) -> None:
         """Set the background for a PHA data set.
 
@@ -7101,13 +7194,26 @@ class Session(sherpa.ui.utils.Session):
 
         """
         if bkg is None:
-            id, bkg = bkg, id
-        data = self._get_pha_data(id)
+            idval = self.get_default_id()
+            bkg = id
+        else:
+            idval = self._fix_id(id)
+
+        # Ensure we have PHA data (for source and background).
+        data = self._get_pha_data(idval)
         _check_type(bkg, DataPHA, 'bkg', 'a PHA data set')
-        data.set_background(bkg, bkg_id)
+
+        bkg_idval = self._fix_background_id(idval, bkg_id)
+        data.set_background(bkg, bkg_idval)
+
+        # Ensure the load-bkg store is cleared.
+        with suppress(KeyError):
+            del self._load_bkg_store[idval][bkg_idval]
+            if len(self._load_bkg_store[idval]) == 0:
+                del self._load_bkg_store[idval]
 
     def list_bkg_ids(self,
-                     id: Optional[IdType] = None
+                     id: IdType | None = None
                      ) -> list[IdType]:
         """List all the background identifiers for a data set.
 
@@ -7136,8 +7242,8 @@ class Session(sherpa.ui.utils.Session):
         return list(self._get_pha_data(id)._backgrounds.keys())
 
     def list_response_ids(self,
-                          id: Optional[IdType] = None,
-                          bkg_id: Optional[IdType] = None
+                          id: IdType | None = None,
+                          bkg_id: IdType | None = None
                           ) -> list[IdType]:
         """List all the response identifiers of a data set.
 
@@ -7287,7 +7393,7 @@ class Session(sherpa.ui.utils.Session):
             info("dataset %s: %s", idval, fstring)
 
     def get_analysis(self,
-                     id: Optional[IdType] = None
+                     id: IdType | None = None
                      ) -> str:
         """Return the units used when fitting spectral data.
 
@@ -7418,7 +7524,7 @@ class Session(sherpa.ui.utils.Session):
             self._get_img_data(id).set_coord(coord)
 
     # DOC-TODO: docs need to be added to sherpa.astro.data.get_coord
-    def get_coord(self, id: Optional[IdType] = None) -> str:
+    def get_coord(self, id: IdType | None = None) -> str:
         """Get the coordinate system used for image analysis.
 
         Parameters
@@ -7447,8 +7553,8 @@ class Session(sherpa.ui.utils.Session):
         return self._get_img_data(id).coord
 
     def ignore_bad(self,
-                   id: Optional[IdType] = None,
-                   bkg_id: Optional[IdType] = None
+                   id: IdType | None = None,
+                   bkg_id: IdType | None = None
                    ) -> None:
         """Exclude channels marked as bad in a PHA data set.
 
@@ -7799,8 +7905,8 @@ class Session(sherpa.ui.utils.Session):
             sherpa.ui.utils.report_filter_change(idstr, ofilter, nfilter)
 
     def notice2d_id(self,
-                    ids: Union[IdType, Sequence[IdType]],
-                    val: Optional[str] = None
+                    ids: IdType | IdTypes | None,
+                    val: str | None = None
                     ) -> None:
         """Include a spatial region of a data set.
 
@@ -7884,8 +7990,8 @@ class Session(sherpa.ui.utils.Session):
             sherpa.ui.utils.report_filter_change(idstr, ofilter, nfilter)
 
     def ignore2d_id(self,
-                    ids: Union[IdType, Sequence[IdType]],
-                    val: Optional[str] = None
+                    ids: IdType | IdTypes | None,
+                    val: str | None = None
                     ) -> None:
         """Exclude a spatial region from a data set.
 
@@ -7962,7 +8068,7 @@ class Session(sherpa.ui.utils.Session):
             sherpa.ui.utils.report_filter_change(idstr, ofilter, nfilter)
 
     def notice2d_image(self,
-                       ids: Optional[Union[IdType, Sequence[IdType]]] = None
+                       ids: IdType | IdTypes | None = None
                        ) -> None:
         """Include pixels using the region defined in the image viewer.
 
@@ -8034,7 +8140,7 @@ class Session(sherpa.ui.utils.Session):
             self.notice2d_id(idval, regions)
 
     def ignore2d_image(self,
-                       ids: Optional[Union[IdType, Sequence[IdType]]] = None
+                       ids: IdType | IdTypes | None = None
                        ) -> None:
         """Exclude pixels using the region defined in the image viewer.
 
@@ -8110,8 +8216,9 @@ class Session(sherpa.ui.utils.Session):
             self.ignore2d_id(idval, regions)
 
     # DOC-TODO: how best to include datastack support? How is it handled here?
-    def load_bkg(self, id, arg=None, use_errors=False,
-                 bkg_id: Optional[IdType] = None
+    def load_bkg(self, id, arg=None,
+                 use_errors: bool = False,
+                 bkg_id: IdType | None = None
                  ) -> None:
         """Load the background from a file and add it to a PHA data set.
 
@@ -8176,19 +8283,82 @@ class Session(sherpa.ui.utils.Session):
 
         """
         if arg is None:
-            id, arg = arg, id
+            idval = self.get_default_id()
+            arg = id
+        else:
+            idval = self._fix_id(id)
 
         bkgsets = self.unpack_bkg(arg, use_errors)
 
+        def mk_pha_store(data: DataPHA) -> dict[str, Any]:
+            """The basic storage information for a PHA file."""
+
+            store = {"id": idval,
+                     "filename": arg,
+                     }
+            if use_errors:
+                store["use_errors"] = use_errors
+
+            # What files were automatically loaded? Track the
+            # identifier and file name in case the user loads
+            # something different. If the code tracks the load
+            # commands then this logic could be removed.
+            #
+            # The responses can be None, so strip them out.
+            #
+            store["arf_ids"] = {}
+            store["rmf_ids"] = {}
+            for resp_id in data.response_ids:
+                arf, rmf = data.get_response(resp_id)
+                if arf is not None:
+                    store["arf_ids"][resp_id] = arf.name
+                if rmf is not None:
+                    store["rmf_ids"][resp_id] = rmf.name
+
+            # Unlike the load_pha/data case, there is no need
+            # to track background information here (as this is
+            # the background).
+            #
+            return store
+
+        # Store values for each bkg_id value, hence the idval is a
+        # dict of dicts, unlike the _load_data_store, which is just a
+        # dict.
+        #
+        fullstore = {}
+        self._load_bkg_store[idval] = fullstore
+
         if np.iterable(bkgsets):
-            for bkgid, bkg in enumerate(bkgsets):
-                self.set_bkg(id, bkg, bkgid + 1)
+            # QUS: do we support PHA2 background files? Technically
+            # we do, but in reality we do not have files like this.
+            #
+            # NOTE: this ignores the bkg_id argument.
+            #
+            bkgids = []
+            for bkgid, bkg in enumerate(bkgsets, 1):
+                self.set_bkg(idval, bkg, bkgid)
+                bkgids.append(bkgid)
+
+                store = mk_pha_store(bkg)
+                store["bkg_id"] = bkgid
+
+                # Note that since bkgids is a mutable argument, the
+                # final value stored in bkgidvals will list all
+                # related identifiers.
+                #
+                fullstore[bkg_id] = store
+
         else:
-            self.set_bkg(id, bkgsets, bkg_id)
+            bkg_idval = self._fix_background_id(idval, bkg_id)
+            self.set_bkg(idval, bkgsets, bkg_idval)
+
+            store = mk_pha_store(bkgsets)
+            store["bkg_id"] = bkg_idval
+            fullstore[bkg_idval] = store
 
     def group(self,
-              id: Optional[IdType] = None,
-              bkg_id: Optional[IdType] = None
+              id: IdType | None = None,
+              bkg_id: IdType | None = None
               ) -> None:
         """Turn on the grouping for a PHA data set.
 
@@ -8256,11 +8426,6 @@ class Session(sherpa.ui.utils.Session):
         The ``grouped`` field of a PHA data set is set to ``True`` when
         the data is grouped.
 
-        References
-        ----------
-
-        `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
-
         Examples
         --------
 
@@ -8299,7 +8464,7 @@ class Session(sherpa.ui.utils.Session):
         _pha_report_filter_change(self, id, bkg_id, change)
 
     def set_grouping(self, id, val=None,
-                     bkg_id: Optional[IdType] = None
+                     bkg_id: IdType | None = None
                      ) -> None:
         """Apply a set of grouping flags to a PHA data set.
 
@@ -8355,14 +8520,15 @@ class Session(sherpa.ui.utils.Session):
         they are interpreted as the `id` and `val` parameters,
         respectively.
 
-        The meaning of the grouping column is taken from the OGIP standard, which says
-        that +1 indicates the start of a bin, -1 if the channel is part
-        of group, and 0 if the data grouping is undefined for all channels.
+        The meaning of the grouping column is taken from the OGIP
+        standard [1]_, which says that +1 indicates the start of a
+        bin, -1 if the channel is part of group, and 0 if the data
+        grouping is undefined for all channels.
 
         References
         ----------
 
-        `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
+        .. [1] `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
 
         Examples
         --------
@@ -8392,8 +8558,8 @@ class Session(sherpa.ui.utils.Session):
         _pha_report_filter_change(self, id, bkg_id, change)
 
     def get_grouping(self,
-                     id: Optional[IdType] = None,
-                     bkg_id: Optional[IdType] = None):
+                     id: IdType | None = None,
+                     bkg_id: IdType | None = None):
         """Return the grouping array for a PHA data set.
 
         The function returns the grouping value for each channel in
@@ -8434,14 +8600,15 @@ class Session(sherpa.ui.utils.Session):
 
         Notes
         -----
-        The meaning of the grouping column is taken from the OGIP standard which says
-        that +1 indicates the start of a bin, -1 if the channel is part
-        of group, and 0 if the data grouping is undefined for all channels.
+        The meaning of the grouping column is taken from the OGIP
+        standard [1]_, which says that +1 indicates the start of a
+        bin, -1 if the channel is part of group, and 0 if the data
+        grouping is undefined for all channels.
 
         References
         ----------
 
-        `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
+        .. [1] `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
 
         Examples
         --------
@@ -8462,7 +8629,7 @@ class Session(sherpa.ui.utils.Session):
         return data.grouping
 
     def set_quality(self, id, val=None,
-                    bkg_id: Optional[IdType] = None
+                    bkg_id: IdType | None = None
                     ) -> None:
         """Apply a set of quality flags to a PHA data set.
 
@@ -8506,16 +8673,16 @@ class Session(sherpa.ui.utils.Session):
         they are interpreted as the `id` and `val` parameters,
         respectively.
 
-        The meaning of the quality column is taken from the OGIP standard, which says
-        that 0 indicates a "good" channel, 1 and 2 are for channels that
-        are identified as "bad" or "dubious" (respectively) by software,
-        5 indicates a "bad" channel set by the user, and values of 3 or 4
-        are not used.
+        The meaning of the quality column is taken from the OGIP
+        standard [1]_, which says that 0 indicates a "good" channel, 1
+        and 2 are for channels that are identified as "bad" or
+        "dubious" (respectively) by software, 5 indicates a "bad"
+        channel set by the user, and values of 3 or 4 are not used.
 
         References
         ----------
 
-        `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
+        .. [1] `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
 
         Examples
         --------
@@ -8550,8 +8717,8 @@ class Session(sherpa.ui.utils.Session):
     # get_data().exposure [= ...]
 
     def get_quality(self,
-                    id: Optional[IdType] = None,
-                    bkg_id: Optional[IdType] = None):
+                    id: IdType | None = None,
+                    bkg_id: IdType | None = None):
         """Return the quality flags for a PHA data set.
 
         The function returns the quality value for each channel in
@@ -8593,16 +8760,16 @@ class Session(sherpa.ui.utils.Session):
 
         Notes
         -----
-        The meaning of the quality column is taken from the OGIP standard, which says
-        that 0 indicates a "good" channel, 1 and 2 are for channels that
-        are identified as "bad" or "dubious" (respectively) by software,
-        5 indicates a "bad" channel set by the user, and values of 3 or 4
-        are not used.
+        The meaning of the quality column is taken from the OGIP
+        standard [1]_, which says that 0 indicates a "good" channel, 1
+        and 2 are for channels that are identified as "bad" or
+        "dubious" (respectively) by software, 5 indicates a "bad"
+        channel set by the user, and values of 3 or 4 are not used.
 
         References
         ----------
 
-        `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
+        .. [1] `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
 
         Examples
         --------
@@ -8630,8 +8797,8 @@ class Session(sherpa.ui.utils.Session):
         return data.quality
 
     def ungroup(self,
-                id: Optional[IdType] = None,
-                bkg_id: Optional[IdType] = None
+                id: IdType | None = None,
+                bkg_id: IdType | None = None
                 ) -> None:
         """Turn off the grouping for a PHA data set.
 
@@ -8685,11 +8852,6 @@ class Session(sherpa.ui.utils.Session):
         grouping applied to the source data set is used for both
         source and background data sets.
 
-        References
-        ----------
-
-        `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
-
         Examples
         --------
 
@@ -8706,7 +8868,6 @@ class Session(sherpa.ui.utils.Session):
         False
 
         """
-        data = self._get_pha_data(id, bkg_id)
 
         # This will call the background datasets to be ungrouped
         # as well (when bkg_id is not set).
@@ -8727,7 +8888,7 @@ class Session(sherpa.ui.utils.Session):
     # "bad" channels, rather than ones to ignore
 
     def group_bins(self, id, num=None,
-                   bkg_id: Optional[IdType] = None,
+                   bkg_id: IdType | None = None,
                    tabStops=None) -> None:
         """Group into a fixed number of bins.
 
@@ -8858,7 +9019,7 @@ class Session(sherpa.ui.utils.Session):
     # DOC-TODO: should num= be renamed val= to better match
     # underlying code/differ from group_bins?
     def group_width(self, id, num=None,
-                    bkg_id: Optional[IdType] = None,
+                    bkg_id: IdType | None = None,
                     tabStops=None
                     ) -> None:
         """Group into a fixed bin width.
@@ -8987,7 +9148,7 @@ class Session(sherpa.ui.utils.Session):
         _pha_report_filter_change(self, id, bkg_id, change)
 
     def group_counts(self, id, num=None,
-                     bkg_id: Optional[IdType] = None,
+                     bkg_id: IdType | None = None,
                      maxLength=None,
                      tabStops=None
                      ) -> None:
@@ -9124,7 +9285,7 @@ class Session(sherpa.ui.utils.Session):
     # DOC-TODO: check the Poisson stats claim; I'm guessing it means
     #           gaussian (i.e. sqrt(n))
     def group_snr(self, id, snr=None,
-                  bkg_id: Optional[IdType] = None,
+                  bkg_id: IdType | None = None,
                   maxLength=None,
                   tabStops=None,
                   errorCol=None
@@ -9255,7 +9416,7 @@ class Session(sherpa.ui.utils.Session):
         _pha_report_filter_change(self, id, bkg_id, change)
 
     def group_adapt(self, id, min=None,
-                    bkg_id: Optional[IdType] = None,
+                    bkg_id: IdType | None = None,
                     maxLength=None,
                     tabStops=None
                     ) -> None:
@@ -9383,7 +9544,7 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-TODO: shouldn't this be snr=None rather than min=None
     def group_adapt_snr(self, id, min=None,
-                        bkg_id: Optional[IdType] = None,
+                        bkg_id: IdType | None = None,
                         maxLength=None,
                         tabStops=None,
                         errorCol=None
@@ -9517,7 +9678,7 @@ class Session(sherpa.ui.utils.Session):
 
         _pha_report_filter_change(self, id, bkg_id, change)
 
-    def subtract(self, id: Optional[IdType] = None) -> None:
+    def subtract(self, id: IdType | None = None) -> None:
         """Subtract the background estimate from a data set.
 
         The ``subtract`` function performs a channel-by-channel
@@ -9559,18 +9720,20 @@ class Session(sherpa.ui.utils.Session):
 
         The equation for the subtraction is::
 
-           src_counts - bg_counts * (src_exposure * src_backscal)
-                                    -----------------------------
-                                     (bg_exposure * bg_backscal)
+           src_counts - bkg_counts * src_scale / bkg_scale
 
-        where src_exposure and bg_exposure are the source and
-        background exposure times, and src_backscal and bg_backscal
+           src_scale = src_exposure * src_backscal
+
+           bkg_scale = bkg_exposure * bkg_backscal
+
+        where src_exposure and bkg_exposure are the source and
+        background exposure times, and src_backscal and bkg_backscal
         are the source and background backscales.  The backscale, read
         from the ``BACKSCAL`` header keyword of the `PHA file
         <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/node5.html>`_,
         is the ratio of data extraction area to total detector area.
 
-        The ``subtracted`` field of a dataset is set to ``True`` when
+        The ``subtracted`` field of a dataset is set to `True` when
         the background is subtracted.
 
         Examples
@@ -9600,7 +9763,7 @@ class Session(sherpa.ui.utils.Session):
         if not d.subtracted:
             d.subtract()
 
-    def unsubtract(self, id: Optional[IdType] = None) -> None:
+    def unsubtract(self, id: IdType | None = None) -> None:
         """Undo any background subtraction for the data set.
 
         The `unsubtract` function undoes any changes made by
@@ -9662,6 +9825,10 @@ class Session(sherpa.ui.utils.Session):
         model, instrument response (given as an ARF and RMF), and exposure
         time, along with a Poisson noise term. A background component can
         be included.
+
+        .. versionchanged:: 4.17.1
+           Improvements for faking data when the channel range does
+           not start at 1.
 
         .. versionchanged:: 4.16.1
            Several bugs have been addressed when simulating data with
@@ -9728,7 +9895,9 @@ class Session(sherpa.ui.utils.Session):
            If None, the default, then the data is simulated using the
            `sherpa.utils.poisson_noise` routine. If set, it must be a
            callable that takes a ndarray of the predicted values and
-           returns a ndarray of the same size with the simulated data.
+           an optional rng argument that takes a NumPy random
+           generator, and returns a ndarray of the same size with the
+           simulated data.
 
         Raises
         ------
@@ -9859,7 +10028,8 @@ class Session(sherpa.ui.utils.Session):
             rmf0 = rmf
 
         if pha.channel is None:
-            pha.channel = sao_arange(1, rmf0.detchans)
+            pha.channel = sao_arange(rmf0.offset,
+                                     rmf0.detchans + rmf0.offset - 1)
 
         elif len(pha.channel) != rmf0.detchans:
             raise DataErr('incompatibleresp', rmf.name, str(idval))
@@ -9900,7 +10070,7 @@ class Session(sherpa.ui.utils.Session):
             pha.grouping = grouping
 
         if pha.grouping is not None:
-            if sherpa.utils.bool_cast(grouped):
+            if bool_cast(grouped):
                 pha.group()
             else:
                 pha.ungroup()
@@ -9947,7 +10117,7 @@ class Session(sherpa.ui.utils.Session):
                 # that the old model expression will be lost).
                 #
                 old_model = self.get_bkg_source(idval)
-            except ModelErr as me:
+            except ModelErr:
                 old_model = None
 
             for bkg_id in pha.background_ids:
@@ -10113,7 +10283,7 @@ class Session(sherpa.ui.utils.Session):
     set_full_model.__annotations__ = sherpa.ui.utils.Session.set_full_model.__annotations__
 
     def _add_convolution_models(self,
-                                id: Optional[IdType],
+                                id: IdType | None,
                                 data, model, is_source):
         """Add in "hidden" components to the model expression.
 
@@ -10164,8 +10334,8 @@ class Session(sherpa.ui.utils.Session):
         return pha.get_full_response(pileup_model)
 
     def get_response(self,
-                     id: Optional[IdType] = None,
-                     bkg_id: Optional[IdType] = None
+                     id: IdType | None = None,
+                     bkg_id: IdType | None = None
                      ):
         """Return the response information applied to a PHA data set.
 
@@ -10225,7 +10395,7 @@ class Session(sherpa.ui.utils.Session):
         pha = self._get_pha_data(idval, bkg_id)
         return self._get_response(idval, pha)
 
-    def get_pileup_model(self, id: Optional[IdType] = None):
+    def get_pileup_model(self, id: IdType | None = None):
         """Return the pile up model for a data set.
 
         Return the pile up model set by a call to `set_pileup_model`.
@@ -10266,7 +10436,7 @@ class Session(sherpa.ui.utils.Session):
         return self._get_item(id, self._pileup_models, 'pileup model',
                               'has not been set')
 
-    def delete_pileup_model(self, id: Optional[IdType] = None) -> None:
+    def delete_pileup_model(self, id: IdType | None = None) -> None:
         """Delete the pile up model for a data set.
 
         Remove the pile up model applied to a source model.
@@ -10383,8 +10553,8 @@ class Session(sherpa.ui.utils.Session):
                        'model', 'a model object or model expression string')
 
     def get_bkg_source(self,
-                       id: Optional[IdType] = None,
-                       bkg_id: Optional[IdType] = None
+                       id: IdType | None = None,
+                       bkg_id: IdType | None = None
                        ):
         """Return the model expression for the background of a PHA data set.
 
@@ -10437,8 +10607,8 @@ class Session(sherpa.ui.utils.Session):
         return model
 
     def get_bkg_model(self,
-                      id: Optional[IdType] = None,
-                      bkg_id: Optional[IdType] = None
+                      id: IdType | None = None,
+                      bkg_id: IdType | None = None
                       ):
         """Return the model expression for the background of a PHA data set.
 
@@ -10516,7 +10686,7 @@ class Session(sherpa.ui.utils.Session):
         return resp(src)
 
     def set_bkg_full_model(self, id, model=None,
-                           bkg_id: Optional[IdType] = None
+                           bkg_id: IdType | None = None
                            ) -> None:
         """Define the convolved background model expression for a PHA data set.
 
@@ -10627,7 +10797,7 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-TODO: should probably explain more about how backgrounds are fit?
     def set_bkg_model(self, id, model=None,
-                      bkg_id: Optional[IdType] = None
+                      bkg_id: IdType | None = None
                       ) -> None:
         """Set the background model expression for a PHA data set.
 
@@ -10732,8 +10902,8 @@ class Session(sherpa.ui.utils.Session):
     set_bkg_source = set_bkg_model
 
     def delete_bkg_model(self,
-                         id: Optional[IdType] = None,
-                         bkg_id: Optional[IdType] = None
+                         id: IdType | None = None,
+                         bkg_id: IdType | None = None
                          ) -> None:
         """Delete the background model expression for a data set.
 
@@ -10783,50 +10953,53 @@ class Session(sherpa.ui.utils.Session):
         self._background_sources.get(idval, {}).pop(bkg_id, None)
 
     def _read_user_model(self, filename, *args, **kwargs):
-        x = None
-        y = None
-        try:
-            data = self.unpack_ascii(filename, *args, **kwargs)
-            x = data.get_x()
-            y = data.get_y()
+        """Read in user model data from a file.
 
-        # we have to check for the case of a *single* column in an ascii file
-        # extract the single array from the read and bypass the dataset
-        except TypeError:
-            hdu, _ = sherpa.astro.io.backend.get_ascii_data(filename,
-                                                            *args,
-                                                            **kwargs)
-            y = hdu.columns[0].values
-        except Exception:
+        While some options can be set by keyword arguments,
+        fundamentally, this is trying out a list of possible formats
+        (ASCII with the backend, general table (e. g. fits), image)
+        until one works.
+        If no working backend is loaded, this falls back to the
+        sherpa.ui version, which can read ascii files.
+        """
+        def read_backend(func, filename, *args, **kwargs):
+            hdu, _ = func(filename, *args, **kwargs)
+            cols = hdu.columns
+            if len(cols) == 0:
+                raise IOErr(f"No column data found in {filename}")
+            if len(cols) == 1:
+                return (None, cols[0].values)
+            return (cols[0].values, cols[1].values)
+
+        read_backend_ascii = partial(read_backend,
+                                     sherpa.astro.io.backend.get_ascii_data)
+        read_backend_table = partial(read_backend,
+                                     sherpa.astro.io.backend.get_table_data)
+
+        def read_backend_image(self, filename, *args, **kwargs):
+            data = self.unpack_image(filename, *args, **kwargs)
+            return (None, data.get_y())
+
+        def read_with_super(self, filename, *args, **kwargs):
+            return super()._read_user_model(filename, *args, **kwargs)
+
+        for func in (read_backend_ascii,
+                     read_backend_table,
+                     # The following two need "self", so we make them a method
+                     MethodType(read_backend_image, self),
+                     MethodType(read_with_super, self)):
             try:
-                data = self.unpack_table(filename, *args, **kwargs)
-                x = data.get_x()
-                y = data.get_y()
-
-            # we have to check for the case of a *single* column in a
-            # fits table
-            # extract the single array from the read and bypass the dataset
-            except TypeError:
-                hdu, _ = sherpa.astro.io.backend.get_table_data(filename,
-                                                                *args,
-                                                                **kwargs)
-                y = hdu.columns[0].values
-
-            except Exception:
-                # unpack_data doesn't include a call to try
-                # getting data from image, so try that here.
-                data = self.unpack_image(filename, *args, **kwargs)
-                # x = data.get_x()
-                y = data.get_y()
-
-        return (x, y)
+                return func(filename, *args, **kwargs)
+            except:
+                pass
+        raise IOErr(f"No column data found in {filename} with supported file formats")
 
     def load_xstable_model(self, modelname, filename,
                            etable=False) -> None:
         """Load a XSPEC table model.
 
-        Create an additive ('atable', [1]), multiplicative
-        ('mtable', [2]), or exponential ('etable', [3]) XSPEC
+        Create an additive ('atable', [1]_), multiplicative
+        ('mtable', [2]_), or exponential ('etable', [3]_) XSPEC
         table model component. These models may have multiple model
         parameters.
 
@@ -10845,7 +11018,7 @@ class Session(sherpa.ui.utils.Session):
            The identifier for this model component.
         filename : str
            The name of the FITS file containing the data, which should
-           match the XSPEC table model definition [4].
+           match the XSPEC table model definition [4]_.
         etable : bool, optional
            Set if this is an etable (as there's no way to determine this
            from the file itself). Defaults to False.
@@ -10879,13 +11052,13 @@ class Session(sherpa.ui.utils.Session):
         References
         ----------
 
-        1. https://heasarc.gsfc.nasa.gov/docs/xanadu/xspec/manual/XSmodelAtable.html
+        .. [1] https://heasarc.gsfc.nasa.gov/docs/xanadu/xspec/manual/XSmodelAtable.html
 
-        2. https://heasarc.gsfc.nasa.gov/docs/xanadu/xspec/manual/XSmodelMtable.html
+        .. [2] https://heasarc.gsfc.nasa.gov/docs/xanadu/xspec/manual/XSmodelMtable.html
 
-        3. https://heasarc.gsfc.nasa.gov/docs/xanadu/xspec/manual/XSmodelEtable.html
+        .. [3] https://heasarc.gsfc.nasa.gov/docs/xanadu/xspec/manual/XSmodelEtable.html
 
-        4. `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
+        .. [4] `K. A. Arnaud, I. M. George & A. F. Tennant, "The OGIP Spectral File Format" <https://heasarc.gsfc.nasa.gov/docs/heasarc/ofwg/docs/spectra/ogip_92_007/ogip_92_007.html>`_
 
         Examples
         --------
@@ -10914,25 +11087,31 @@ class Session(sherpa.ui.utils.Session):
         self._tbl_models.append(tablemodel)
         self._add_model_component(tablemodel)
 
-    # also in sherpa.utils
+    # implementation just calls super, but that calls `self._read_user_model`
+    # which is overwritten in this class.
+    # As a consequence, this method accepts a wider range of inputs
+    # (such as fits files) than the super method (only ascii files) and
+    # thus we do define a method here just so we can write a new docstring.
     # DOC-NOTE: can filename be a crate/hdulist?
-    # DOC-TODO: how to describe the supported args/kwargs (not just for this function)?
     def load_table_model(self, modelname, filename,
-                         method=sherpa.utils.linear_interp, *args,
+                         *args,
                          **kwargs) -> None:
         # pylint: disable=W1113
         """Load tabular or image data and use it as a model component.
-
-        .. note:: Deprecated in Sherpa 4.9
-                  The new `load_xstable_model` routine should be used for
-                  loading XSPEC table model files. Support for these files
-                  will be removed from `load_table_model` in the 4.17
-                  release.
 
         A table model is defined on a grid of points which is
         interpolated onto the independent axis of the data set. The
         model has a single parameter, ``ampl``, which is used to scale
         the data, and it can be fixed or allowed to vary during a fit.
+        The ``load_xstable_model`` routine must be used with XSPEC table
+        models.
+
+        Tables can take many forms. The most common are 1D data (with 2 columns),
+        1D data with integrated bins (with columns xlow, xhigh, y), and 2D data such
+        as an image. This function will try to infer the format of the data from
+        the structure of the file given.
+        Details also depend on the file type (fits or ascii) and the backend in use
+        (crates, astropy, or just the build-in ascii reader).
 
         Parameters
         ----------
@@ -10942,15 +11121,17 @@ class Session(sherpa.ui.utils.Session):
            The name of the file containing the data, which should
            contain two columns, which are the x and y values for
            the data, or be an image.
-        method : func
-           The interpolation method to use to map the input data onto
-           the coordinate grid of the data set. Linear,
-           nearest-neighbor, and polynomial schemes are provided in
-           the sherpa.utils module.
-        args
-           Arguments for reading in the data.
+        method : func, optional
+           The interpolation method to use to map the input data onto the
+           coordinate grid of the data set.
+           Sherpa provides `~sherpa.utils.linear_interp`,
+           `~sherpa.utils.nearest_interp`, `~sherpa.utils.neville`, and
+           `~sherpa.utils.neville2d` in `sherpa.utils` but other functions
+           with the same signature can be used.
         kwargs
-           Keyword arguments for reading in the data.
+           The accepted keyword arguments depend on the file type and
+           backend used to read in the data. They are listed in the "notes" section below.
+
 
         See Also
         --------
@@ -10963,14 +11144,63 @@ class Session(sherpa.ui.utils.Session):
 
         Notes
         -----
-        Examples of interpolation schemes provided by `sherpa.utils`
-        are: `linear_interp`, `nearest_interp`, `neville`, and
-        `neville2d`.
+
+        * Keywords for ASCII tables
+
+            ncols : int, optional
+                The number of columns to read in (the first ``ncols`` columns
+                in the file). This is ignored if ``colkeys`` is given.
+            colkeys : array of str, optional
+                An array of the column name to read in. The default is `None`.
+            sep : str, optional
+                The separator character. The default is ``' '``.
+            dstype : data class to use, optional
+                Used to check that the data file contains enough columns.
+            comment : str, optional
+                The comment character. The default is ``'#'``.
+            require_floats : bool, optional
+                If `True` (the default), non-numeric data values will
+                raise a `ValueError`.
+
+        * Keywords for FITS tables
+
+            ncols : int, optional
+                The number of columns to read in when colkeys is not
+                set (the first ncols columns are chosen).
+            colkeys : sequence of str or None, optional
+                If given, what columns from the table should be selected,
+                otherwise the backend selects. The default is `None`.
+                Names are compared using a case insensitive match.
+            make_copy : bool, optional
+                If set then the returned NumPy arrays are explicitly copied,
+                rather than using a reference from the data structure
+                created by the backend. Backends are not required to
+                honor this setting. The default is `True`.
+            fix_type : bool, optional
+                Should the returned arrays be converted to the
+                `sherpa.utils.numeric_types.SherpaFloat` type. The default
+                is `True`.
+            blockname : str or None, optional
+                The name of the "block" (HDU) to read the column data (useful
+                for data structures containing multiple blocks/HDUs) or None.
+                Names are compared using a case insensitive match.
+            hdrkeys : sequence of str or None, optional
+                If set, the table structure must contain these keys, and the
+                values are returned.  Names are compared using a case
+                insensitive match.
+
+        * Keywords for FITS images
+
+            coord : { 'logical', 'image', 'physical', 'world', 'wcs' }, optional
+                Ensure that the image contains the given coordinate system.
+            dstype : optional
+                The image class to use. The default is `~sherpa.astro.data.DataIMG`.
+
 
         Examples
         --------
 
-        Load in the data from filt.fits and use it to multiply
+        Load in the data from "filt.fits" and use it to multiply
         the source model (a power law and a gaussian). Allow
         the amplitude for the table model to vary between 1
         and 1e6, starting at 1e3.
@@ -10986,36 +11216,7 @@ class Session(sherpa.ui.utils.Session):
         >>> set_source('img', emap * gauss2d)
 
         """
-
-        try:
-            self.load_xstable_model(modelname, filename)
-
-            # Since users don't see DeprecationWarnings in ipython
-            # let's be explicit now, as most people are not aware of
-            # this change.
-            #
-            msg = 'Use load_xstable_model to load XSPEC table models'
-            warnings.warn(msg, DeprecationWarning)
-            warning(msg)
-            return
-        except Exception:
-            pass
-
-        x = None
-        y = None
-        try:
-            x, y = self._read_user_model(filename, *args, **kwargs)
-        except Exception:
-            data = sherpa.io.read_data(filename, ncols=2)
-            x = data.x
-            y = data.y
-
-        tablemodel = TableModel(modelname)
-        tablemodel.method = method
-        tablemodel.filename = filename
-        tablemodel.load(x, y)
-        self._tbl_models.append(tablemodel)
-        self._add_model_component(tablemodel)
+        super().load_table_model(modelname, filename, *args, **kwargs)
 
     # ## also in sherpa.utils
     # DOC-TODO: how to describe *args/**kwargs
@@ -11106,7 +11307,7 @@ class Session(sherpa.ui.utils.Session):
         >>> set_source(myfunc + gauss1d.gline)
 
         """
-        usermodel = sherpa.models.UserModel(modelname)
+        usermodel = UserModel(modelname)
         usermodel.calc = func
         usermodel._file = filename
         if filename is not None:
@@ -11119,8 +11320,8 @@ class Session(sherpa.ui.utils.Session):
     ###########################################################################
 
     def _prepare_fit(self,
-                     id: Optional[IdType],
-                     otherids: Sequence[IdType] = ()
+                     id: IdType | None,
+                     otherids: IdTypes = ()
                      ) -> list[sherpa.ui.utils.FitStore]:
         """Ensure we have all the requested ids, datasets, and models.
 
@@ -11192,8 +11393,8 @@ class Session(sherpa.ui.utils.Session):
         return out
 
     def _prepare_bkg_fit(self,
-                         id: Optional[IdType],
-                         otherids: Sequence[IdType] = ()
+                         id: IdType | None,
+                         otherids: IdTypes = ()
                          ) -> list[BkgFitStore]:
         """Ensure we have all the requested background ids, datasets, and models.
 
@@ -11254,8 +11455,8 @@ class Session(sherpa.ui.utils.Session):
         return out
 
     def _get_bkg_fit(self,
-                     id: Optional[IdType],
-                     otherids: Sequence[IdType] = (),
+                     id: IdType | None,
+                     otherids: IdTypes = (),
                      estmethod=None, numcores=1
                      ) -> tuple[tuple[IdType, ...], Fit]:
         """Create the fit object for the given identifiers.
@@ -11299,7 +11500,7 @@ class Session(sherpa.ui.utils.Session):
     # at the code it is always set to False.
     #
     def fit(self,
-            id: Optional[IdType] = None,
+            id: IdType | None = None,
             *otherids: IdType,
             **kwargs
             ) -> None:
@@ -11314,6 +11515,10 @@ class Session(sherpa.ui.utils.Session):
         be added using `set_iter_method` to try and improve the
         fit. The final fit results are displayed to the screen and can
         be retrieved with `get_fit_results`.
+
+        .. versionchanged:: 4.17.1
+           The parameter ``record_steps`` was added to keep parameter
+           values of each iteration with the fit results.
 
         .. versionchanged:: 4.17.0
            The outfile parameter can now be sent a Path object or a
@@ -11334,6 +11539,11 @@ class Session(sherpa.ui.utils.Session):
            overwritten (``True``) or if it raises an exception
            (``False``, the default setting). This is only used if
            `outfile` is set to a string or Path object.
+        record_steps : bool, optional
+            If `True`, then the parameter values and statistic value
+            are recorded at each iteration in an array in the
+            `~sherpa.fit.FitResults` object that you can obtain with
+            `get_fit_results`.
 
         Raises
         ------
@@ -11369,6 +11579,9 @@ class Session(sherpa.ui.utils.Session):
         `fit_bkg` function can be used to fit models to just the
         background data.
 
+        The screen output from the fit can be controlled with the
+        `SherpaVerbosity` context manager, as shown in the examples.
+
         If outfile is sent a file handle then it is not closed by this
         routine.
 
@@ -11389,6 +11602,17 @@ class Session(sherpa.ui.utils.Session):
 
         >>> fit(1, 2, 3)
 
+        Fit the dataset 'jet' and keep the values for each parameter
+        in every optimization step (this example assumes that the
+        model for the data set 'jet' has a parameter called
+        'const1d.c0'):
+
+        >>> fit('jet', record_steps=True)
+        >>> fres = get_fit_results()
+        >>> for row in fres.record_steps:
+        ...     print(f"{row['nfev']} {row['statistic']:8.6e} {row['const1d.c0']:6.4f}")
+        [... output here ...]
+
         Fit data set 'jet' and write the fit results to the text file
         'jet.fit', over-writing it if it already exists:
 
@@ -11403,12 +11627,22 @@ class Session(sherpa.ui.utils.Session):
         >>> fit(outfile=out)
         >>> txt = out.getvalue()
 
+        The messages from `fit` use the standard Sherpa logging
+        infrastructure, and so can be ignored by using
+        `SherpaVerbosity`:
+
+        >>> from sherpa.utils.logging import SherpaVerbosity
+        >>> with SherpaVerbosity("WARN"):
+        ...     fit()
+        ...
+        >>> fres = get_fit_results()
+
         """
         kwargs['bkg_only'] = False
         self._fit(id, *otherids, **kwargs)
 
     def fit_bkg(self,
-                id: Optional[IdType] = None,
+                id: IdType | None = None,
                 *otherids: IdType,
                 **kwargs
                 ) -> None:
@@ -11420,6 +11654,10 @@ class Session(sherpa.ui.utils.Session):
         then be frozen before fitting the data, or to ensure that
         these parameters are well defined before performing a
         simultaneous source and background fit.
+
+        .. versionchanged:: 4.17.1
+           The parameter ``record_steps`` was added to keep parameter
+           values of each iteration with the fit results.
 
         .. versionchanged:: 4.17.0
            The outfile parameter can now be sent a Path object or a
@@ -11441,6 +11679,11 @@ class Session(sherpa.ui.utils.Session):
            overwritten (``True``) or if it raises an exception
            (``False``, the default setting). This is only used if
            `outfile` is set to a string or Path object.
+        record_steps : bool, optional
+            If `True`, then the parameter values and statistic value
+            are recorded at each iteration in an array in the
+            `~sherpa.fit.FitResults` object that you can obtain with
+            `get_fit_results`.
 
         Raises
         ------
@@ -11459,6 +11702,9 @@ class Session(sherpa.ui.utils.Session):
         -----
         This is only for PHA data sets where the background is being
         modelled, rather than subtracted from the data.
+
+        The screen output from the fit can be controlled with the
+        `SherpaVerbosity` context manager, as shown in the examples.
 
         If outfile is sent a file handle then it is not closed by this
         routine.
@@ -11487,25 +11733,42 @@ class Session(sherpa.ui.utils.Session):
         >>> fit_bkg(outfile=out)
         >>> txt = out.getvalue()
 
+        The messages from `fit_bkg` use the standard Sherpa logging
+        infrastructure, and so can be ignored by using
+        `SherpaVerbosity`:
+
+        >>> from sherpa.utils.logging import SherpaVerbosity
+        >>> with SherpaVerbosity("WARN"):
+        ...     fit_bkg()
+        ...
+        >>> fres = get_fit_results()
+
         """
         kwargs['bkg_only'] = True
         self._fit(id, *otherids, **kwargs)
 
     def _fit(self,
-             id: Optional[IdType] = None,
+             id: IdType | None = None,
              *otherids: IdType,
              **kwargs
              ) -> None:
         # pylint: disable=W1113
 
-        # validate the kwds to f.fit() so user typos do not
-        # result in regular fit
-        # valid_keys = sherpa.utils.get_keyword_names(sherpa.fit.Fit.fit)
-        valid_keys = ('outfile', 'clobber', 'filter_nan', 'cache', 'numcores', 'bkg_only')
-        for key in kwargs.keys():
+        # Validate the kwds to f.fit() so user typos are caught.
+        # TODO: should cache be included here?
+        #
+        valid_keys = list(sherpa.utils.get_keyword_names(Fit.fit))
+        valid_keys += ['filter_nan', 'cache', 'bkg_only']
+        for key in kwargs:
             if key not in valid_keys:
                 raise TypeError(f"unknown keyword argument: '{key}'")
 
+        # NOTE: this replaces the default "numcores=None" argument,
+        # which may be surprising for users who have expected it
+        # to use multiple cores. At this time the multi-core fit
+        # code should be considered "experimental" so this probably
+        # works out well.
+        #
         numcores = kwargs.get('numcores', 1)
 
         if 'bkg_only' in kwargs and kwargs.pop('bkg_only'):
@@ -11513,6 +11776,7 @@ class Session(sherpa.ui.utils.Session):
         else:
             ids, f = self._get_fit(id, otherids, numcores=numcores)
 
+        # TODO: why is this needed / used?
         if 'filter_nan' in kwargs and kwargs.pop('filter_nan'):
             for idval in ids:
                 data = self.get_data(idval)
@@ -11562,8 +11826,10 @@ class Session(sherpa.ui.utils.Session):
     ###########################################################################
 
     def get_data_plot(self,
-                      id: Optional[IdType] = None,
-                      recalc=True):
+                      id: IdType | None = None,
+                      recalc: bool = True,
+                      copy: bool = True
+                      ):
         if recalc:
             data = self.get_data(id)
         else:
@@ -11574,16 +11840,18 @@ class Session(sherpa.ui.utils.Session):
             if recalc:
                 plotobj.prepare(data, self.get_stat())
 
-            return plotobj
+            return cpy(plotobj, copy)
 
-        return super().get_data_plot(id, recalc=recalc)
+        return super().get_data_plot(id, recalc=recalc, copy=copy)
 
     get_data_plot.__doc__ = sherpa.ui.utils.Session.get_data_plot.__doc__
     get_data_plot.__annotations__ = sherpa.ui.utils.Session.get_data_plot.__annotations__
 
     def get_model_plot(self,
-                       id: Optional[IdType] = None,
-                       recalc=True):
+                       id: IdType | None = None,
+                       recalc: bool = True,
+                       copy: bool = True
+                       ):
         if recalc:
             data = self.get_data(id)
         else:
@@ -11594,18 +11862,26 @@ class Session(sherpa.ui.utils.Session):
             if recalc:
                 plotobj.prepare(data, self.get_model(id), self.get_stat())
 
-            return plotobj
+            return cpy(plotobj, copy)
 
-        return super().get_model_plot(id, recalc=recalc)
+        return super().get_model_plot(id, recalc=recalc, copy=copy)
 
     get_model_plot.__doc__ = sherpa.ui.utils.Session.get_model_plot.__doc__
     get_model_plot.__annotations__ = sherpa.ui.utils.Session.get_model_plot.__annotations__
 
     # also in sherpa.utils, but without the lo/hi arguments
     def get_source_plot(self,
-                        id: Optional[IdType] = None,
-                        lo=None, hi=None, recalc=True):
+                        id: IdType | None = None,
+                        lo: float | None = None,
+                        hi: float | None = None,
+                        recalc: bool = True,
+                        copy: bool = True
+                        ):
         """Return the data used by plot_source.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -11620,6 +11896,10 @@ class Session(sherpa.ui.utils.Session):
            If ``False`` then the results from the last call to
            `plot_source` (or `get_source_plot`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -11689,17 +11969,19 @@ class Session(sherpa.ui.utils.Session):
             if recalc:
                 plotobj.prepare(data, self.get_source(id), lo=lo, hi=hi)
 
-            return plotobj
+            return cpy(plotobj, copy)
 
-        return super().get_source_plot(id, recalc=recalc)
+        return super().get_source_plot(id, recalc=recalc, copy=copy)
 
     def get_fit_plot(self,
-                     id: Optional[IdType] = None,
-                     recalc=True):
+                     id: IdType | None = None,
+                     recalc: bool = True,
+                     copy: bool = True
+                     ):
 
         plotobj = self._plot_types["fit"][0]
         if not recalc:
-            return plotobj
+            return cpy(plotobj, copy)
 
         data = self.get_data(id)
         if isinstance(data, DataPHA):
@@ -11719,18 +12001,27 @@ class Session(sherpa.ui.utils.Session):
                              self.get_stat())
 
             plotobj.prepare(dataobj, modelobj)
-            return plotobj
+            return cpy(plotobj, copy)
 
-        return super().get_fit_plot(id, recalc=recalc)
+        return super().get_fit_plot(id, recalc=recalc, copy=copy)
 
     get_fit_plot.__doc__ = sherpa.ui.utils.Session.get_fit_plot.__doc__
     get_fit_plot.__annotations__ = sherpa.ui.utils.Session.get_fit_plot.__annotations__
 
-    def get_model_component_plot(self, id, model=None, recalc=True):
+    def get_model_component_plot(self,
+                                 id,
+                                 model=None,
+                                 recalc: bool = True,
+                                 copy: bool = True
+                                 ):
         """Return the data used to create the model-component plot.
 
         For PHA data, the response model is automatically added by the
         routine unless the model contains a response.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -11743,6 +12034,10 @@ class Session(sherpa.ui.utils.Session):
            If ``False`` then the results from the last call to
            `plot_model_component` (or `get_model_component_plot`)
            are returned, otherwise the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -11816,12 +12111,18 @@ class Session(sherpa.ui.utils.Session):
 
                 plotobj.prepare(data, model, self.get_stat())
 
-            return plotobj
+            return cpy(plotobj, copy)
 
-        return super().get_model_component_plot(id, model=model, recalc=recalc)
+        return super().get_model_component_plot(id, model=model,
+                                                recalc=recalc, copy=copy)
 
     # copy doc string from sherpa.utils
-    def get_source_component_plot(self, id, model=None, recalc=True):
+    def get_source_component_plot(self,
+                                  id,
+                                  model=None,
+                                  recalc: bool = True,
+                                  copy: bool = True
+                                  ):
         if model is None:
             id, model = model, id
         model = self._check_model(model)
@@ -11836,16 +12137,19 @@ class Session(sherpa.ui.utils.Session):
             if recalc:
                 plotobj.prepare(data, model, self.get_stat())
 
-            return plotobj
+            return cpy(plotobj, copy)
 
-        return super().get_source_component_plot(id, model=model, recalc=recalc)
+        return super().get_source_component_plot(id, model=model,
+                                                 recalc=recalc, copy=copy)
 
     get_source_component_plot.__doc__ = sherpa.ui.utils.Session.get_source_component_plot.__doc__
     get_source_component_plot.__annotations__ = sherpa.ui.utils.Session.get_source_component_plot.__annotations__
 
     def get_ratio_plot(self,
-                       id: Optional[IdType] = None,
-                       recalc=True):
+                       id: IdType | None = None,
+                       recalc: bool = True,
+                       copy: bool = True
+                       ):
         if recalc:
             data = self.get_data(id)
         else:
@@ -11856,16 +12160,18 @@ class Session(sherpa.ui.utils.Session):
             if recalc:
                 plotobj.prepare(data, self.get_model(id), self.get_stat())
 
-            return plotobj
+            return cpy(plotobj, copy)
 
-        return super().get_ratio_plot(id, recalc=recalc)
+        return super().get_ratio_plot(id, recalc=recalc, copy=copy)
 
     get_ratio_plot.__doc__ = sherpa.ui.utils.Session.get_ratio_plot.__doc__
     get_ratio_plot.__annotations__ = sherpa.ui.utils.Session.get_ratio_plot.__annotations__
 
     def get_resid_plot(self,
-                       id: Optional[IdType] = None,
-                       recalc=True):
+                       id: IdType | None = None,
+                       recalc: bool = True,
+                       copy: bool = True
+                       ):
         if recalc:
             data = self.get_data(id)
         else:
@@ -11876,16 +12182,18 @@ class Session(sherpa.ui.utils.Session):
             if recalc:
                 plotobj.prepare(data, self.get_model(id), self.get_stat())
 
-            return plotobj
+            return cpy(plotobj, copy)
 
-        return super().get_resid_plot(id, recalc=recalc)
+        return super().get_resid_plot(id, recalc=recalc, copy=copy)
 
     get_resid_plot.__doc__ = sherpa.ui.utils.Session.get_resid_plot.__doc__
     get_resid_plot.__annotations__ = sherpa.ui.utils.Session.get_resid_plot.__annotations__
 
     def get_delchi_plot(self,
-                        id: Optional[IdType] = None,
-                        recalc=True):
+                        id: IdType | None = None,
+                        recalc: bool = True,
+                        copy: bool = True
+                        ):
         if recalc:
             data = self.get_data(id)
         else:
@@ -11896,16 +12204,18 @@ class Session(sherpa.ui.utils.Session):
             if recalc:
                 plotobj.prepare(data, self.get_model(id), self.get_stat())
 
-            return plotobj
+            return cpy(plotobj, copy)
 
-        return super().get_delchi_plot(id, recalc=recalc)
+        return super().get_delchi_plot(id, recalc=recalc, copy=copy)
 
     get_delchi_plot.__doc__ = sherpa.ui.utils.Session.get_delchi_plot.__doc__
     get_delchi_plot.__annotations__ = sherpa.ui.utils.Session.get_delchi_plot.__annotations__
 
     def get_chisqr_plot(self,
-                        id: Optional[IdType] = None,
-                        recalc=True):
+                        id: IdType | None = None,
+                        recalc: bool = True,
+                        copy: bool = True
+                        ):
         if recalc:
             data = self.get_data(id)
         else:
@@ -11916,18 +12226,22 @@ class Session(sherpa.ui.utils.Session):
             if recalc:
                 plotobj.prepare(data, self.get_model(id), self.get_stat())
 
-            return plotobj
+            return cpy(plotobj, copy)
 
-        return super().get_chisqr_plot(id, recalc=recalc)
+        return super().get_chisqr_plot(id, recalc=recalc, copy=copy)
 
     get_chisqr_plot.__doc__ = sherpa.ui.utils.Session.get_chisqr_plot.__doc__
     get_chisqr_plot.__annotations__ = sherpa.ui.utils.Session.get_chisqr_plot.__annotations__
 
     def get_pvalue_plot(self, null_model=None, alt_model=None, conv_model=None,
                         id: IdType = 1,
-                        otherids: Sequence[IdType] = (),
-                        num=500, bins=25, numcores=None,
-                        recalc=False):
+                        otherids: IdTypes = (),
+                        num: int = 500,
+                        bins: int = 25,
+                        numcores: int | None = None,
+                        recalc: bool = False,
+                        copy: bool = True
+                        ):
 
         if recalc and conv_model is None and \
            isinstance(self.get_data(id), DataPHA):
@@ -11936,15 +12250,22 @@ class Session(sherpa.ui.utils.Session):
         return super().get_pvalue_plot(null_model=null_model, alt_model=alt_model,
                                        conv_model=conv_model, id=id, otherids=otherids,
                                        num=num, bins=bins, numcores=numcores,
-                                       recalc=recalc)
+                                       recalc=recalc, copy=copy)
 
     get_pvalue_plot.__doc__ = sherpa.ui.utils.Session.get_pvalue_plot.__doc__
     get_pvalue_plot.__annotations__ = sherpa.ui.utils.Session.get_pvalue_plot.__annotations__
 
     def get_order_plot(self,
-                       id: Optional[IdType] = None,
-                       orders=None, recalc=True):
+                       id: IdType | None = None,
+                       orders=None,
+                       recalc: bool = True,
+                       copy: bool = True
+                       ):
         """Return the data used by plot_order.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -11959,6 +12280,10 @@ class Session(sherpa.ui.utils.Session):
            If ``False`` then the results from the last call to
            `plot_order` (or `get_order_plot`) are returned, otherwise
            the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -11994,13 +12319,19 @@ class Session(sherpa.ui.utils.Session):
             plotobj.prepare(self._get_pha_data(id),
                             self.get_model(id), orders=orders)
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_arf_plot(self,
-                     id: Optional[IdType] = None,
-                     resp_id: Optional[IdType] = None,
-                     recalc=True):
+                     id: IdType | None = None,
+                     resp_id: IdType | None = None,
+                     recalc: bool = True,
+                     copy: bool = True
+                     ):
         """Return the data used by plot_arf.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12015,6 +12346,10 @@ class Session(sherpa.ui.utils.Session):
            If ``False`` then the results from the last call to
            `plot_arf` (or `get_arf_plot`) are returned, otherwise
            the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12049,7 +12384,7 @@ class Session(sherpa.ui.utils.Session):
 
         plotobj = self._plot_types["arf"][0]
         if not recalc:
-            return plotobj
+            return cpy(plotobj, copy)
 
         idval = self._fix_id(id)
         data = self._get_pha_data(idval)
@@ -12058,13 +12393,19 @@ class Session(sherpa.ui.utils.Session):
             raise DataErr('noarf', idval)
 
         plotobj.prepare(arf, data)
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_rmf_plot(self,
-                     id: Optional[IdType] = None,
-                     resp_id: Optional[IdType] = None,
-                     recalc=True):
+                     id: IdType | None = None,
+                     resp_id: IdType | None = None,
+                     recalc: bool = True,
+                     copy: bool = True
+                     ):
         """Return the data used by plot_rmf.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         .. versionadded:: 4.16.0
 
@@ -12081,6 +12422,10 @@ class Session(sherpa.ui.utils.Session):
            If ``False`` then the results from the last call to
            `plot_rmf` (or `get_rmf_plot`) are returned, otherwise
            the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12113,7 +12458,7 @@ class Session(sherpa.ui.utils.Session):
 
         plotobj = self._plot_types["rmf"][0]
         if not recalc:
-            return plotobj
+            return cpy(plotobj, copy)
 
         idval = self._fix_id(id)
         data = self._get_pha_data(idval)
@@ -12122,13 +12467,19 @@ class Session(sherpa.ui.utils.Session):
             raise DataErr('norsp', idval)
 
         plotobj.prepare(rmf, data)
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_bkg_fit_plot(self,
-                         id: Optional[IdType] = None,
-                         bkg_id: Optional[IdType] = None,
-                         recalc=True):
+                         id: IdType | None = None,
+                         bkg_id: IdType | None = None,
+                         recalc: bool = True,
+                         copy: bool = True
+                         ):
         """Return the data used by plot_bkg_fit.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12142,6 +12493,10 @@ class Session(sherpa.ui.utils.Session):
            If ``False`` then the results from the last call to
            `plot_bkg_fit` (or `get_bkg_fit_plot`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12202,26 +12557,32 @@ class Session(sherpa.ui.utils.Session):
 
         plotobj = self._plot_types["bkg_fit"][0]
         if not recalc:
-            return plotobj
+            return cpy(plotobj, copy)
 
-        dataobj = self.get_bkg_plot(id, bkg_id, recalc=recalc)
+        dataobj = self.get_bkg_plot(id, bkg_id, recalc=recalc, copy=copy)
 
         # We don't use get_bkg_model_plot as that uses the ungrouped data
         # modelobj = self.get_bkg_model_plot(id, bkg_id, recalc=recalc)
 
-        modelobj = self._bkgmodelplot
+        modelobj = cpy(self._bkgmodelplot, copy)
         modelobj.prepare(self.get_bkg(id, bkg_id),
                          self.get_bkg_model(id, bkg_id),
                          self.get_stat())
 
         plotobj.prepare(dataobj, modelobj)
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_bkg_model_plot(self,
-                           id: Optional[IdType] = None,
-                           bkg_id: Optional[IdType] = None,
-                           recalc=True):
+                           id: IdType | None = None,
+                           bkg_id: IdType | None = None,
+                           recalc: bool = True,
+                           copy: bool = True
+                           ):
         """Return the data used by plot_bkg_model.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12235,6 +12596,10 @@ class Session(sherpa.ui.utils.Session):
            If ``False`` then the results from the last call to
            `plot_bkg_model` (or `get_bkg_model_plot`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12275,13 +12640,19 @@ class Session(sherpa.ui.utils.Session):
                             self.get_bkg_model(id, bkg_id),
                             self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_bkg_plot(self,
-                     id: Optional[IdType] = None,
-                     bkg_id: Optional[IdType] = None,
-                     recalc=True):
+                     id: IdType | None = None,
+                     bkg_id: IdType | None = None,
+                     recalc: bool = True,
+                     copy: bool = True
+                     ):
         """Return the data used by plot_bkg.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12295,6 +12666,10 @@ class Session(sherpa.ui.utils.Session):
            If ``False`` then the results from the last call to
            `plot_bkg` (or `get_bkg_plot`) are returned, otherwise
            the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12343,12 +12718,21 @@ class Session(sherpa.ui.utils.Session):
             plotobj.prepare(self.get_bkg(id, bkg_id),
                             self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
-    def get_bkg_source_plot(self, id=None, lo=None, hi=None,
-                            bkg_id: Optional[IdType] = None,
-                            recalc=True):
+    def get_bkg_source_plot(self,
+                            id: IdType | None = None,
+                            lo: float | None = None,
+                            hi: float | None = None,
+                            bkg_id: IdType | None = None,
+                            recalc: bool = True,
+                            copy: bool = True
+                            ):
         """Return the data used by plot_bkg_source.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12366,6 +12750,10 @@ class Session(sherpa.ui.utils.Session):
            If ``False`` then the results from the last call to
            `plot_bkg_source` (or `get_bkg_source_plot`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12437,13 +12825,19 @@ class Session(sherpa.ui.utils.Session):
                             self.get_bkg_source(id, bkg_id),
                             lo=lo, hi=hi)
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_bkg_resid_plot(self,
-                           id: Optional[IdType] = None,
-                           bkg_id: Optional[IdType] = None,
-                           recalc=True):
+                           id: IdType | None = None,
+                           bkg_id: IdType | None = None,
+                           recalc: bool = True,
+                           copy: bool = True
+                           ):
         """Return the data used by plot_bkg_resid.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12457,6 +12851,10 @@ class Session(sherpa.ui.utils.Session):
            If ``False`` then the results from the last call to
            `plot_bkg_resid` (or `get_bkg_resid_plot`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12498,13 +12896,19 @@ class Session(sherpa.ui.utils.Session):
                             self.get_bkg_model(id, bkg_id),
                             self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_bkg_ratio_plot(self,
-                           id: Optional[IdType] = None,
-                           bkg_id: Optional[IdType] = None,
-                           recalc=True):
+                           id: IdType | None = None,
+                           bkg_id: IdType | None = None,
+                           recalc: bool = True,
+                           copy: bool = True
+                           ):
         """Return the data used by plot_bkg_ratio.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12518,6 +12922,10 @@ class Session(sherpa.ui.utils.Session):
            If ``False`` then the results from the last call to
            `plot_bkg_ratio` (or `get_bkg_ratio_plot`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12559,13 +12967,19 @@ class Session(sherpa.ui.utils.Session):
                             self.get_bkg_model(id, bkg_id),
                             self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_bkg_delchi_plot(self,
-                            id: Optional[IdType] = None,
-                            bkg_id: Optional[IdType] = None,
-                            recalc=True):
+                            id: IdType | None = None,
+                            bkg_id: IdType | None = None,
+                            recalc: bool = True,
+                            copy: bool = True
+                            ):
         """Return the data used by plot_bkg_delchi.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12579,6 +12993,10 @@ class Session(sherpa.ui.utils.Session):
            If ``False`` then the results from the last call to
            `plot_bkg_delchi` (or `get_bkg_delchi_plot`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12621,13 +13039,19 @@ class Session(sherpa.ui.utils.Session):
                             self.get_bkg_model(id, bkg_id),
                             self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_bkg_chisqr_plot(self,
-                            id: Optional[IdType] = None,
-                            bkg_id: Optional[IdType] = None,
-                            recalc=True):
+                            id: IdType | None = None,
+                            bkg_id: IdType | None = None,
+                            recalc: bool = True,
+                            copy: bool = True
+                            ):
         """Return the data used by plot_bkg_chisqr.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12641,6 +13065,10 @@ class Session(sherpa.ui.utils.Session):
            If ``False`` then the results from the last call to
            `plot_bkg_chisqr` (or `get_bkg_chisqr_plot`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12683,14 +13111,23 @@ class Session(sherpa.ui.utils.Session):
                             self.get_bkg_model(id, bkg_id),
                             self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
-    def _prepare_energy_flux_plot(self, plot, lo, hi, id, num, bins,
-                                  correlated, numcores,
-                                  bkg_id: Optional[IdType],
-                                  scales=None, model=None,
-                                  otherids: Sequence[IdType] = (),
-                                  clip='hard'):
+    def _prepare_energy_flux_plot(self,
+                                  plot,
+                                  lo,
+                                  hi,
+                                  id,
+                                  num,
+                                  bins,
+                                  correlated,
+                                  numcores,
+                                  bkg_id: IdType | None,
+                                  scales=None,
+                                  model=None,
+                                  otherids: IdTypes = (),
+                                  clip: ClipValue = 'hard'
+                                  ):
         """Run sample_energy_flux and convert to a plot.
         """
         dist = self.sample_energy_flux(lo, hi, id=id, otherids=otherids,
@@ -12700,12 +13137,21 @@ class Session(sherpa.ui.utils.Session):
         plot.prepare(dist, bins)
         return plot
 
-    def _prepare_photon_flux_plot(self, plot, lo, hi, id, num, bins,
-                                  correlated, numcores,
-                                  bkg_id: Optional[IdType],
-                                  scales=None, model=None,
-                                  otherids: Sequence[IdType]=(),
-                                  clip='hard'):
+    def _prepare_photon_flux_plot(self,
+                                  plot,
+                                  lo,
+                                  hi,
+                                  id,
+                                  num: int,
+                                  bins,
+                                  correlated: bool,
+                                  numcores: int | None,
+                                  bkg_id: IdType | None,
+                                  scales=None,
+                                  model=None,
+                                  otherids: IdTypes=(),
+                                  clip: ClipValue = 'hard'
+                                  ):
         """Run sample_photon_flux and convert to a plot.
         """
         dist = self.sample_photon_flux(lo, hi, id=id, otherids=otherids,
@@ -12715,24 +13161,32 @@ class Session(sherpa.ui.utils.Session):
         plot.prepare(dist, bins)
         return plot
 
-    def get_energy_flux_hist(self, lo=None, hi=None,
-                             id: Optional[IdType] = None,
-                             num=7500,
-                             bins=75,
-                             correlated=False,
-                             numcores=None,
-                             bkg_id: Optional[IdType] = None,
-                             scales=None,
+    def get_energy_flux_hist(self,
+                             lo: float | None = None,
+                             hi: float | None = None,
+                             id: IdType | None = None,
+                             num: int = 7500,
+                             bins: int = 75,
+                             correlated: bool = False,
+                             numcores: int | None = None,
+                             bkg_id: IdType | None = None,
+                             scales: np.ndarray | None = None,
                              model=None,
-                             otherids: Sequence[IdType] = (),
-                             recalc=True,
-                             clip='hard'):
+                             otherids: IdTypes = (),
+                             recalc: bool = True,
+                             clip: ClipValue = 'hard',
+                             copy: bool = True
+                             ) -> sherpa.astro.plot.EnergyFluxHistogram:
         """Return the data displayed by plot_energy_flux.
 
         The get_energy_flux_hist() function calculates a histogram of
         simulated energy flux values representing the energy flux probability
         distribution for a model component, accounting for the errors on the
         model parameters.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         .. versionchanged:: 4.12.2
            The scales parameter is no longer ignored when set and the
@@ -12783,7 +13237,7 @@ class Session(sherpa.ui.utils.Session):
            of the covariance matrix). If the scales parameter is not
            given then the covariance matrix is evaluated for the
            current model and best-fit parameters.
-        model : model, optional
+        model : Model, optional
            The model to integrate. If left as `None` then the source
            model for the dataset will be used. This can be used to
            calculate the unabsorbed flux, as shown in the examples.
@@ -12801,6 +13255,10 @@ class Session(sherpa.ui.utils.Session):
             hard limits if they exceed them. A value of 'soft' uses
             the soft limits instead, and 'none' applies no
             clipping.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12810,12 +13268,8 @@ class Session(sherpa.ui.utils.Session):
 
         See Also
         --------
-        get_photon_flux_hist : Return the data displayed by plot_photon_flux.
-        plot_energy_flux : Display the energy flux distribution.
-        plot_photon_flux : Display the photon flux distribution.
-        sample_energy_flux : Return the energy flux distribution of a model.
-        sample_flux : Return the flux distribution of a model.
-        sample_photon_flux : Return the photon flux distribution of a model.
+        get_photon_flux_hist, plot_energy_flux, plot_photon_flux,
+        sample_energy_flux, sample_flux, sample_photon_flux
 
         Examples
         --------
@@ -12860,26 +13314,34 @@ class Session(sherpa.ui.utils.Session):
                                            otherids=otherids, clip=clip,
                                            numcores=numcores, bkg_id=bkg_id)
 
-        return plotobj
+        return cpy(plotobj, copy)
 
-    def get_photon_flux_hist(self, lo=None, hi=None,
-                             id: Optional[IdType] = None,
-                             num=7500,
-                             bins=75,
-                             correlated=False,
-                             numcores=None,
-                             bkg_id: Optional[IdType] = None,
-                             scales=None,
+    def get_photon_flux_hist(self,
+                             lo: float | None = None,
+                             hi: float | None = None,
+                             id: IdType | None = None,
+                             num: int = 7500,
+                             bins: int = 75,
+                             correlated: bool = False,
+                             numcores: int | None = None,
+                             bkg_id: IdType | None = None,
+                             scales: np.ndarray | None = None,
                              model=None,
-                             otherids: Sequence[IdType] = (),
-                             recalc=True,
-                             clip='hard'):
+                             otherids: IdTypes = (),
+                             recalc: bool = True,
+                             clip: ClipValue = 'hard',
+                             copy: bool = True
+                             ) -> sherpa.astro.plot.PhotonFluxHistogram:
         """Return the data displayed by plot_photon_flux.
 
         The get_photon_flux_hist() function calculates a histogram of
         simulated photon flux values representing the photon flux probability
         distribution for a model component, accounting for the errors on the
         model parameters.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         .. versionchanged:: 4.12.2
            The scales parameter is no longer ignored when set and the
@@ -12929,7 +13391,7 @@ class Session(sherpa.ui.utils.Session):
            of the covariance matrix). If the scales parameter is not
            given then the covariance matrix is evaluated for the
            current model and best-fit parameters.
-        model : model, optional
+        model : Model, optional
            The model to integrate. If left as `None` then the source
            model for the dataset will be used. This can be used to
            calculate the unabsorbed flux, as shown in the examples.
@@ -12947,6 +13409,10 @@ class Session(sherpa.ui.utils.Session):
             hard limits if they exceed them. A value of 'soft' uses
             the soft limits instead, and 'none' applies no
             clipping.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12956,12 +13422,8 @@ class Session(sherpa.ui.utils.Session):
 
         See Also
         --------
-        get_energy_flux_hist : Return the data displayed by plot_energy_flux.
-        plot_energy_flux : Display the energy flux distribution.
-        plot_photon_flux : Display the photon flux distribution.
-        sample_energy_flux : Return the energy flux distribution of a model.
-        sample_flux : Return the flux distribution of a model.
-        sample_photon_flux : Return the photon flux distribution of a model.
+        get_energy_flux_hist, plot_energy_flux, plot_photon_flux,
+        sample_energy_flux, sample_flux, sample_photon_flux
 
         Examples
         --------
@@ -13006,22 +13468,30 @@ class Session(sherpa.ui.utils.Session):
                                            otherids=otherids, clip=clip,
                                            numcores=numcores, bkg_id=bkg_id)
 
-        return plotobj
+        return cpy(plotobj, copy)
 
+    # TODO: should resp_id allow multiple values?
+    #
     def plot_arf(self,
-                 id: Optional[IdType] = None,
-                 resp_id: Optional[IdType] = None,
-                 replot=False, overplot=False,
-                 clearwindow=True,
+                 id: IdType | IdTypes | None = None,
+                 resp_id: IdType | None = None,
+                 replot: bool = False,
+                 overplot: bool = False,
+                 clearwindow: bool = True,
                  **kwargs) -> None:
         """Plot the ARF associated with a data set.
 
         Display the effective area curve from the ARF
         component of a PHA data set.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set with an ARF. If not given then the default
            identifier is used, as returned by `get_default_id`.
         resp_id : int, str, or None, optional
@@ -13078,16 +13548,20 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        plotobj = self.get_arf_plot(id, resp_id, recalc=not replot)
+        plotobj = self._get_plot_objects(id, self.get_arf_plot,
+                                         resp_id=resp_id,
+                                         recalc=not replot)
         self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
                    **kwargs)
 
-
+    # TODO: should resp_id allow multiple values?
+    #
     def plot_rmf(self,
-                 id: Optional[IdType] = None,
-                 resp_id: Optional[IdType] = None,
-                 replot=False, overplot=False,
-                 clearwindow=True,
+                 id: IdType | IdTypes | None = None,
+                 resp_id: IdType | None = None,
+                 replot: bool = False,
+                 overplot: bool = False,
+                 clearwindow: bool = True,
                  **kwargs) -> None:
         """Plot the RMF associated with a data set.
 
@@ -13096,11 +13570,16 @@ class Session(sherpa.ui.utils.Session):
         and generates a plot with several histograms that show the energy
         redistribution for those specific energies.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         .. versionadded:: 4.16.0
 
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set with a RMF. If not given then the default
            identifier is used, as returned by `get_default_id`.
         resp_id : int, str, or None, optional
@@ -13156,16 +13635,20 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        plotobj = self.get_rmf_plot(id, resp_id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
-
+        plotobj = self._get_plot_objects(id, self.get_rmf_plot,
+                                         resp_id=resp_id,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     # DOC-NOTE: also in sherpa.utils, but without the lo/hi arguments
     def plot_source(self,
-                    id: Optional[IdType] = None,
-                    lo=None, hi=None,
-                    replot=False, overplot=False, clearwindow=True,
+                    id: IdType | IdTypes | None = None,
+                    lo: float | None = None,
+                    hi: float | None = None,
+                    replot: bool = False,
+                    overplot: bool = False,
+                    clearwindow: bool = True,
                     **kwargs) -> None:
         """Plot the source expression for a data set.
 
@@ -13174,9 +13657,14 @@ class Session(sherpa.ui.utils.Session):
         created by `set_psf` or ARF and RMF automatically created for
         a PHA data set).
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         lo : number, optional
@@ -13217,6 +13705,11 @@ class Session(sherpa.ui.utils.Session):
         >>> plot_source(1)
         >>> plot_source(2, overplot=True)
 
+        Overplot the source model for data set 2 in blue on data set 1
+        in green:
+
+        >>> plot_source([1, 2], color=["green", "blue"])
+
         Restrict the plot to values between 0.5 and 7 for the
         independent axis:
 
@@ -13232,23 +13725,28 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        data = self.get_data(id)
-        if isinstance(data, DataPHA):
-            # Note: lo/hi arguments mean we can not just rely on superclass
-            plotobj = self.get_source_plot(id, lo=lo, hi=hi, recalc=not replot)
-            self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                       **kwargs)
-            return
+        def get(id, recalc=False, copy=True):
+            data = self.get_data(id)
+            if isinstance(data, DataPHA):
+                kwargs = {"lo": lo, "hi": hi}
+            else:
+                kwargs = {}
 
-        super().plot_source(id=id, replot=replot, overplot=overplot,
-                            clearwindow=clearwindow, **kwargs)
+            return self.get_source_plot(id, recalc=recalc, copy=copy,
+                                        **kwargs)
 
-    # DOC-TODO: is orders the same as resp_id?
+        plotobj = self._get_plot_objects(id, get, recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
+
+    # TODO: should orders allow multiple values (i.e. per identifier)?
+    #
     def plot_order(self,
-                   id: Optional[IdType] = None,
+                   id: IdType | IdTypes | None = None,
                    orders=None,
-                   replot=False, overplot=False,
-                   clearwindow=True,
+                   replot: bool = False,
+                   overplot: bool = False,
+                   clearwindow: bool = True,
                    **kwargs) -> None:
         """Plot the model for a data set convolved by the given response.
 
@@ -13257,9 +13755,14 @@ class Session(sherpa.ui.utils.Session):
         in that it displays the model after passing through a
         response, but allows the user to select which response to use.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int or str, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         orders : optional
@@ -13303,20 +13806,29 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        plotobj = self.get_order_plot(id, orders=orders, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_order_plot,
+                                         orders=orders,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_bkg(self,
-                 id: Optional[IdType] = None,
-                 bkg_id: Optional[IdType] = None,
-                 replot=False, overplot=False, clearwindow=True,
+                 id: IdType | IdTypes | None = None,
+                 bkg_id: IdType | None = None,
+                 replot: bool = False,
+                 overplot: bool = False,
+                 clearwindow: bool = True,
                  **kwargs) -> None:
         """Plot the background values for a PHA data set.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         bkg_id : int, str, or None, optional
@@ -13369,16 +13881,24 @@ class Session(sherpa.ui.utils.Session):
         >>> plot_bkg(1, 1)
         >>> plot_bkg(1, 2, overplot=True)
 
+        Plot background components for datasets "flare" and "quiet":
+
+        >>> plot_bkg(["flare", "quiet"], alpha=0.5)
+
         """
 
-        plotobj = self.get_bkg_plot(id, bkg_id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_bkg_plot,
+                                         bkg_id=bkg_id,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_bkg_model(self,
-                       id: Optional[IdType] = None,
-                       bkg_id: Optional[IdType] = None,
-                       replot=False, overplot=False, clearwindow=True,
+                       id: IdType | IdTypes | None = None,
+                       bkg_id: IdType | None = None,
+                       replot: bool = False,
+                       overplot: bool = False,
+                       clearwindow: bool = True,
                        **kwargs) -> None:
         """Plot the model for the background of a PHA data set.
 
@@ -13386,9 +13906,14 @@ class Session(sherpa.ui.utils.Session):
         set, which includes any instrument response (the
         ARF and RMF).
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         bkg_id : int, str, or None, optional
@@ -13431,26 +13956,36 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        plotobj = self.get_bkg_model_plot(id, bkg_id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_bkg_model_plot,
+                                         bkg_id=bkg_id,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
+
 
     def plot_bkg_resid(self,
-                       id: Optional[IdType] = None,
-                       bkg_id: Optional[IdType] = None,
-                       replot=False, overplot=False, clearwindow=True,
+                       id: IdType | IdTypes | None = None,
+                       bkg_id: IdType | None = None,
+                       replot: bool = False,
+                       overplot: bool = False,
+                       clearwindow: bool = True,
                        **kwargs) -> None:
         """Plot the residual (data-model) values for the background of a PHA data set.
 
         Display the residuals for the background of a PHA data set
         when it is being fit, rather than subtracted from the source.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         .. versionchanged:: 4.12.0
            The Y axis is now always drawn using a linear scale.
 
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         bkg_id : int, str, or None, optional
@@ -13500,14 +14035,18 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        plotobj = self.get_bkg_resid_plot(id, bkg_id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_bkg_resid_plot,
+                                         bkg_id=bkg_id,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_bkg_ratio(self,
-                       id: Optional[IdType] = None,
-                       bkg_id: Optional[IdType] = None,
-                       replot=False, overplot=False, clearwindow=True,
+                       id: IdType | IdTypes | None = None,
+                       bkg_id: IdType | None = None,
+                       replot: bool = False,
+                       overplot: bool = False,
+                       clearwindow: bool = True,
                        **kwargs) -> None:
         """Plot the ratio of data to model values for the background of a PHA data set.
 
@@ -13515,12 +14054,17 @@ class Session(sherpa.ui.utils.Session):
         of a PHA data set when it is being fit, rather than subtracted
         from the source.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         .. versionchanged:: 4.12.0
            The Y axis is now always drawn using a linear scale.
 
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         bkg_id : int, str, or None, optional
@@ -13569,14 +14113,18 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        plotobj = self.get_bkg_ratio_plot(id, bkg_id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_bkg_ratio_plot,
+                                         bkg_id=bkg_id,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_bkg_delchi(self,
-                        id: Optional[IdType] = None,
-                        bkg_id: Optional[IdType] = None,
-                        replot=False, overplot=False, clearwindow=True,
+                        id: IdType | IdTypes | None = None,
+                        bkg_id: IdType | None = None,
+                        replot: bool = False,
+                        overplot: bool = False,
+                        clearwindow: bool = True,
                         **kwargs) -> None:
         """Plot the ratio of residuals to error for the background of a PHA data set.
 
@@ -13584,12 +14132,17 @@ class Session(sherpa.ui.utils.Session):
         values for the background of a PHA data set when it is being
         fit, rather than subtracted from the source.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         .. versionchanged:: 4.12.0
            The Y axis is now always drawn using a linear scale.
 
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         bkg_id : int, str, or None, optional
@@ -13638,14 +14191,18 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        plotobj = self.get_bkg_delchi_plot(id, bkg_id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_bkg_delchi_plot,
+                                         bkg_id=bkg_id,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_bkg_chisqr(self,
-                        id: Optional[IdType] = None,
-                        bkg_id: Optional[IdType] = None,
-                        replot=False, overplot=False, clearwindow=True,
+                        id: IdType | IdTypes | None = None,
+                        bkg_id: IdType | None = None,
+                        replot: bool = False,
+                        overplot: bool = False,
+                        clearwindow: bool = True,
                         **kwargs) -> None:
         """Plot the chi-squared value for each point of the background of a PHA data set.
 
@@ -13653,9 +14210,14 @@ class Session(sherpa.ui.utils.Session):
         the error values for the background of a PHA data set when it
         is being fit, rather than subtracted from the source.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         bkg_id : int, str, or None, optional
@@ -13699,20 +14261,29 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        plotobj = self.get_bkg_chisqr_plot(id, bkg_id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_bkg_chisqr_plot,
+                                         bkg_id=bkg_id,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_bkg_fit(self,
-                     id: Optional[IdType] = None,
-                     bkg_id: Optional[IdType] = None,
-                     replot=False, overplot=False, clearwindow=True,
+                     id: IdType | IdTypes | None = None,
+                     bkg_id: IdType | None = None,
+                     replot: bool = False,
+                     overplot: bool = False,
+                     clearwindow: bool = True,
                      **kwargs) -> None:
         """Plot the fit results (data, model) for the background of a PHA data set.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         bkg_id : int, str, or None, optional
@@ -13759,15 +14330,20 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        plotobj = self.get_bkg_fit_plot(id, bkg_id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_bkg_fit_plot,
+                                         bkg_id=bkg_id,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_bkg_source(self,
-                        id: Optional[IdType] = None,
-                        lo=None, hi=None,
-                        bkg_id: Optional[IdType] = None,
-                        replot=False, overplot=False, clearwindow=True,
+                        id: IdType | IdTypes | None = None,
+                        lo: float | None = None,
+                        hi: float | None = None,
+                        bkg_id: IdType | None = None,
+                        replot: bool = False,
+                        overplot: bool = False,
+                        clearwindow: bool = True,
                         **kwargs) -> None:
         """Plot the model expression for the background of a PHA data set.
 
@@ -13775,9 +14351,14 @@ class Session(sherpa.ui.utils.Session):
         set. It does not include the instrument response (the ARF and
         RMF).
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         lo : number, optional
@@ -13823,20 +14404,30 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        plotobj = self.get_bkg_source_plot(id, bkg_id=bkg_id, lo=lo, hi=hi,
-                                           recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_bkg_source_plot,
+                                         bkg_id=bkg_id, lo=lo, hi=hi,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
-    def plot_energy_flux(self, lo=None, hi=None,
-                         id: Optional[IdType] = None,
-                         num=7500, bins=75,
-                         correlated=False, numcores=None,
-                         bkg_id: Optional[IdType] = None,
-                         scales=None, model=None,
-                         otherids: Sequence[IdType] = (),
-                         recalc=True, clip='hard',
-                         overplot=False, clearwindow=True,
+    # For now do not try to support multiple identifiers.
+    #
+    def plot_energy_flux(self,
+                         lo: float | None = None,
+                         hi: float | None = None,
+                         id: IdType | None = None,
+                         num: int = 7500,
+                         bins: int = 75,
+                         correlated: bool = False,
+                         numcores: int | None = None,
+                         bkg_id: IdType | None = None,
+                         scales=None,
+                         model=None,
+                         otherids: IdTypes = (),
+                         recalc: bool = True,
+                         clip: ClipValue = 'hard',
+                         overplot: bool = False,
+                         clearwindow: bool = True,
                          **kwargs) -> None:
         """Display the energy flux distribution.
 
@@ -13897,7 +14488,7 @@ class Session(sherpa.ui.utils.Session):
            of the covariance matrix). If the scales parameter is not
            given then the covariance matrix is evaluated for the
            current model and best-fit parameters.
-        model : model, optional
+        model : Model, optional
            The model to integrate. If left as `None` then the source
            model for the dataset will be used. This can be used to
            calculate the unabsorbed flux, as shown in the examples.
@@ -13924,18 +14515,10 @@ class Session(sherpa.ui.utils.Session):
 
         See Also
         --------
-        calc_photon_flux : Integrate the unconvolved source model over a pass band.
-        calc_energy_flux : Integrate the unconvolved source model over a pass band.
-        covar : Estimate the confidence intervals using the confidence method.
-        get_energy_flux_hist : Return the data displayed by plot_energy_flux.
-        get_photon_flux_hist : Return the data displayed by plot_photon_flux.
-        plot_cdf : Plot the cumulative density function of an array.
-        plot_pdf : Plot the probability density function of an array.
-        plot_photon_flux : Display the photon flux distribution.
-        plot_trace : Create a trace plot of row number versus value.
-        sample_energy_flux : Return the energy flux distribution of a model.
-        sample_flux : Return the flux distribution of a model.
-        sample_photon_flux : Return the photon flux distribution of a model.
+        calc_photon_flux, calc_energy_flux, covar,
+        get_energy_flux_hist, get_photon_flux_hist, plot_cdf,
+        plot_pdf, plot_photon_flux, plot_trace, sample_energy_flux,
+        sample_flux, sample_photon_flux
 
         Examples
         --------
@@ -13980,22 +14563,35 @@ class Session(sherpa.ui.utils.Session):
         ...                  id=1, otherids=(2, 3, 4))
 
         """
-        efplot = self.get_energy_flux_hist(lo=lo, hi=hi, id=id, num=num, bins=bins,
-                                           correlated=correlated, numcores=numcores,
-                                           bkg_id=bkg_id, scales=scales, model=model,
-                                           otherids=otherids, clip=clip, recalc=recalc)
+        efplot = self.get_energy_flux_hist(lo=lo, hi=hi, id=id,
+                                           num=num, bins=bins,
+                                           correlated=correlated,
+                                           numcores=numcores,
+                                           bkg_id=bkg_id,
+                                           scales=scales, model=model,
+                                           otherids=otherids,
+                                           clip=clip, recalc=recalc)
         self._plot(efplot, overplot=overplot, clearwindow=clearwindow,
                    **kwargs)
 
-    def plot_photon_flux(self, lo=None, hi=None,
-                         id: Optional[IdType] = None,
-                         num=7500, bins=75,
-                         correlated=False, numcores=None,
-                         bkg_id: Optional[IdType] = None,
-                         scales=None, model=None,
-                         otherids: Sequence[IdType] = (),
-                         recalc=True, clip='hard',
-                         overplot=False, clearwindow=True,
+    # For now do not try to support multiple identifiers.
+    #
+    def plot_photon_flux(self,
+                         lo: float | None = None,
+                         hi: float | None = None,
+                         id: IdType | None = None,
+                         num: int = 7500,
+                         bins: int = 75,
+                         correlated: bool = False,
+                         numcores: int | None = None,
+                         bkg_id: IdType | None = None,
+                         scales=None,
+                         model=None,
+                         otherids: IdTypes = (),
+                         recalc: bool = True,
+                         clip: ClipValue = 'hard',
+                         overplot: bool = False,
+                         clearwindow: bool = True,
                          **kwargs) -> None:
         """Display the photon flux distribution.
 
@@ -14056,7 +14652,7 @@ class Session(sherpa.ui.utils.Session):
            of the covariance matrix). If the scales parameter is not
            given then the covariance matrix is evaluated for the
            current model and best-fit parameters.
-        model : model, optional
+        model : Model, optional
            The model to integrate. If left as `None` then the source
            model for the dataset will be used. This can be used to
            calculate the unabsorbed flux, as shown in the examples.
@@ -14083,18 +14679,10 @@ class Session(sherpa.ui.utils.Session):
 
         See Also
         --------
-        calc_photon_flux : Integrate the unconvolved source model over a pass band.
-        calc_energy_flux : Integrate the unconvolved source model over a pass band.
-        covar : Estimate the confidence intervals using the confidence method.
-        get_energy_flux_hist : Return the data displayed by plot_energy_flux.
-        get_photon_flux_hist : Return the data displayed by plot_photon_flux.
-        plot_cdf : Plot the cumulative density function of an array.
-        plot_pdf : Plot the probability density function of an array.
-        plot_energy_flux : Display the energy flux distribution.
-        plot_trace : Create a trace plot of row number versus value.
-        sample_energy_flux : Return the energy flux distribution of a model.
-        sample_flux : Return the flux distribution of a model.
-        sample_photon_flux : Return the photon flux distribution of a model.
+        calc_photon_flux, calc_energy_flux, covar,
+        get_energy_flux_hist, get_photon_flux_hist, plot_cdf,
+        plot_pdf, plot_energy_flux, plot_trace, sample_energy_flux,
+        sample_flux, sample_photon_flux
 
         Examples
         --------
@@ -14139,65 +14727,34 @@ class Session(sherpa.ui.utils.Session):
         ...                  id=1, otherids=(2, 3, 4))
 
         """
-        pfplot = self.get_photon_flux_hist(lo=lo, hi=hi, id=id, num=num, bins=bins,
-                                           correlated=correlated, numcores=numcores,
-                                           bkg_id=bkg_id, scales=scales, model=model,
-                                           otherids=otherids, clip=clip, recalc=recalc)
+        pfplot = self.get_photon_flux_hist(lo=lo, hi=hi, id=id,
+                                           num=num, bins=bins,
+                                           correlated=correlated,
+                                           numcores=numcores,
+                                           bkg_id=bkg_id,
+                                           scales=scales, model=model,
+                                           otherids=otherids,
+                                           clip=clip, recalc=recalc)
         self._plot(pfplot, overplot=overplot, clearwindow=clearwindow,
                    **kwargs)
 
-    def _bkg_jointplot2(self, plot1, plot2, overplot=False,
-                        clearwindow=True, **kwargs) -> None:
-        """Create a joint plot for bkg, vertically aligned, fit data on the top.
-
-        Parameters
-        ----------
-        plot1 : sherpa.plot.Plot instance
-           The plot to appear in the top panel.
-        plot2 : sherpa.plot.Plot instance
-           The plot to appear in the bottom panel.
-        overplot : bool, optional
-           If ``True`` then add the data to an existing plot, otherwise
-           create a new plot. The default is ``False``.
-        clearwindow : bool, optional
-           Should the existing plot area be cleared before creating this
-           new plot (e.g. for multi-panel plots)?
-
-        """
-
-        # See sherpa.ui.utils.Session._jointplot2
-        #
-        self._jointplot.reset()
-
-        with sherpa.plot.backend:
-            self._jointplot.plottop(plot1, overplot=overplot,
-                                    clearwindow=clearwindow, **kwargs)
-
-            # We know the plot types here but still use get_plot_prefs
-            # to keep the encapsulation.
-            #
-            p2prefs = get_plot_prefs(plot2)
-            oldval = p2prefs['xlog']
-            dprefs = get_plot_prefs(plot1.dataplot)
-            mprefs = get_plot_prefs(plot1.modelplot)
-
-            if dprefs['xlog'] or mprefs['xlog']:
-                p2prefs['xlog'] = True
-
-            self._jointplot.plotbot(plot2, overplot=overplot, **kwargs)
-
-            p2prefs['xlog'] = oldval
-
     def plot_bkg_fit_ratio(self,
-                           id: Optional[IdType] = None,
-                           bkg_id: Optional[IdType] = None,
-                           replot=False, overplot=False, clearwindow=True,
+                           id: IdType | IdTypes | None = None,
+                           bkg_id: IdType | None = None,
+                           replot: bool = False,
+                           overplot: bool = False,
+                           clearwindow: bool = True,
                            **kwargs) -> None:
         """Plot the fit results, and the data/model ratio, for the background of
         a PHA data set.
 
         This creates two plots - the first from `plot_bkg_fit` and the
         second from `plot_bkg_ratio` - for a data set.
+
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
 
         .. versionchanged:: 4.12.2
            The ``overplot`` option now works.
@@ -14206,7 +14763,7 @@ class Session(sherpa.ui.utils.Session):
 
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         bkg_id : int, str, or None, optional
@@ -14261,22 +14818,31 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        plot1obj = self.get_bkg_fit_plot(id, bkg_id, recalc=not replot)
-        plot2obj = self.get_bkg_ratio_plot(id, bkg_id, recalc=not replot)
-        self._bkg_jointplot2(plot1obj, plot2obj,
-                             overplot=overplot, clearwindow=clearwindow,
-                             **kwargs)
+        recalc = not replot
+        plot1obj = self._get_plot_objects(id, self.get_bkg_fit_plot,
+                                          bkg_id=bkg_id, recalc=recalc)
+        plot2obj = self._get_plot_objects(id, self.get_bkg_ratio_plot,
+                                          bkg_id=bkg_id, recalc=recalc)
+        self._jointplot2(plot1obj, plot2obj, overplot=overplot,
+                         clearwindow=clearwindow, **kwargs)
 
     def plot_bkg_fit_resid(self,
-                           id: Optional[IdType] = None,
-                           bkg_id: Optional[IdType] = None,
-                           replot=False, overplot=False, clearwindow=True,
+                           id: IdType | IdTypes | None = None,
+                           bkg_id: IdType | None = None,
+                           replot: bool = False,
+                           overplot: bool = False,
+                           clearwindow: bool = True,
                            **kwargs) -> None:
         """Plot the fit results, and the residuals, for the background of
         a PHA data set.
 
         This creates two plots - the first from `plot_bkg_fit` and the
         second from `plot_bkg_resid` - for a data set.
+
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
 
         .. versionchanged:: 4.12.2
            The ``overplot`` option now works.
@@ -14287,7 +14853,7 @@ class Session(sherpa.ui.utils.Session):
 
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         bkg_id : int, str, or None, optional
@@ -14341,22 +14907,31 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        plot1obj = self.get_bkg_fit_plot(id, bkg_id, recalc=not replot)
-        plot2obj = self.get_bkg_resid_plot(id, bkg_id, recalc=not replot)
-        self._bkg_jointplot2(plot1obj, plot2obj,
-                             overplot=overplot, clearwindow=clearwindow,
-                             **kwargs)
+        recalc = not replot
+        plot1obj = self._get_plot_objects(id, self.get_bkg_fit_plot,
+                                          bkg_id=bkg_id, recalc=recalc)
+        plot2obj = self._get_plot_objects(id, self.get_bkg_resid_plot,
+                                          bkg_id=bkg_id, recalc=recalc)
+        self._jointplot2(plot1obj, plot2obj, overplot=overplot,
+                         clearwindow=clearwindow, **kwargs)
 
     def plot_bkg_fit_delchi(self,
-                            id: Optional[IdType] = None,
-                            bkg_id: Optional[IdType] = None,
-                            replot=False, overplot=False, clearwindow=True,
+                            id: IdType | IdTypes | None = None,
+                            bkg_id: IdType | None = None,
+                            replot: bool = False,
+                            overplot: bool = False,
+                            clearwindow: bool = True,
                             **kwargs) -> None:
         """Plot the fit results, and the residuals, for the background of
         a PHA data set.
 
         This creates two plots - the first from `plot_bkg_fit` and the
         second from `plot_bkg_delchi` - for a data set.
+
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
 
         .. versionchanged:: 4.12.2
            The ``overplot`` option now works.
@@ -14422,20 +14997,22 @@ class Session(sherpa.ui.utils.Session):
 
         """
 
-        plot1obj = self.get_bkg_fit_plot(id, bkg_id, recalc=not replot)
-        plot2obj = self.get_bkg_delchi_plot(id, bkg_id, recalc=not replot)
-        self._bkg_jointplot2(plot1obj, plot2obj,
-                             overplot=overplot, clearwindow=clearwindow,
-                             **kwargs)
+        recalc = not replot
+        plot1obj = self._get_plot_objects(id, self.get_bkg_fit_plot,
+                                          bkg_id=bkg_id, recalc=recalc)
+        plot2obj = self._get_plot_objects(id, self.get_bkg_delchi_plot,
+                                          bkg_id=bkg_id, recalc=recalc)
+        self._jointplot2(plot1obj, plot2obj, overplot=overplot,
+                         clearwindow=clearwindow, **kwargs)
 
     ###########################################################################
     # Analysis Functions
     ###########################################################################
 
     def resample_data(self,
-                      id: Optional[IdType] = None,
+                      id: IdType | None = None,
                       niter: int = 1000,
-                      seed: Optional[int] = None
+                      seed: int | None = None
                       ) -> dict[str, np.ndarray]:
         """Resample data with asymmetric error bars.
 
@@ -14541,20 +15118,25 @@ class Session(sherpa.ui.utils.Session):
         stat = self.get_stat()
         method = self.get_method()
 
-        resampledata = sherpa.sim.ReSampleData(data, model)
+        resampledata = ReSampleData(data, model)
         return resampledata(niter=niter, seed=seed,
                             stat=stat, method=method,
                             rng=self.get_rng())
 
-    def sample_photon_flux(self, lo=None, hi=None,
-                           id: Optional[IdType] = None,
-                           num=1,
-                           scales=None, correlated=False,
-                           numcores=None,
-                           bkg_id: Optional[IdType] = None,
+    def sample_photon_flux(self,
+                           lo: float | None = None,
+                           hi: float | None = None,
+                           id: IdType | None = None,
+                           num: int = 1,
+                           scales: np.ndarray | None = None,
+                           correlated: bool = False,
+                           numcores: int | None = None,
+                           bkg_id: IdType | None = None,
                            model=None,
-                           otherids: Sequence[IdType] = (),
-                           clip='hard'):
+                           otherids: IdTypes = (),
+                           clip: ClipValue = 'hard',
+                           est_method_args: PrefsType | None = None
+                           ) -> np.ndarray:
         """Return the photon flux distribution of a model.
 
         For each iteration, draw the parameter values of the model
@@ -14562,6 +15144,9 @@ class Session(sherpa.ui.utils.Session):
         model over the given range (the flux). The return array
         contains the flux and parameter values for each iteration.
         The units for the flux are as returned by `calc_photon_flux`.
+
+        .. versionchanged:: 4.19.0
+           The routine now accepts the est_method_args parameter.
 
         .. versionchanged:: 4.16.0
            The random number generation is now controlled by the
@@ -14613,7 +15198,7 @@ class Session(sherpa.ui.utils.Session):
            The identifier of the background component to use. This
            should only be set when the line to be measured is in the
            background model.
-        model : model, optional
+        model : Model, optional
            The model to integrate. If left as `None` then the source
            model for the dataset will be used. This can be used to
            calculate the unabsorbed flux, as shown in the examples.
@@ -14629,10 +15214,12 @@ class Session(sherpa.ui.utils.Session):
             clipping. The last column in the returned arrays indicates
             if the row had any clipped parameters (even when clip is
             set to 'none').
+        est_method_args
+           Any extra configuration for the error estimation class.
 
         Returns
         -------
-        vals
+        vals : ndarray
            The return array has the shape ``(num, N+2)``, where ``N``
            is the number of free parameters in the fit and num is the
            `num` parameter.  The rows of this array contain the flux
@@ -14644,16 +15231,9 @@ class Session(sherpa.ui.utils.Session):
 
         See Also
         --------
-        calc_photon_flux : Integrate the unconvolved source model over a pass band.
-        calc_energy_flux : Integrate the unconvolved source model over a pass band.
-        covar : Estimate the confidence intervals using the confidence method.
-        plot_cdf : Plot the cumulative density function of an array.
-        plot_pdf : Plot the probability density function of an array.
-        plot_energy_flux : Display the energy flux distribution.
-        plot_photon_flux : Display the photon flux distribution.
-        plot_trace : Create a trace plot of row number versus value.
-        sample_energy_flux : Return the energy flux distribution of a model.
-        sample_flux : Return the flux distribution of a model.
+        calc_photon_flux, calc_energy_flux, covar, plot_cdf, plot_pdf,
+        plot_energy_flux, plot_photon_flux, plot_trace,
+        sample_energy_flux, sample_flux
 
         Notes
         -----
@@ -14777,7 +15357,7 @@ class Session(sherpa.ui.utils.Session):
             if model is None:
                 model = self.get_bkg_source(id, bkg_id)
 
-        correlated = sherpa.utils.bool_cast(correlated)
+        correlated = bool_cast(correlated)
 
         return sherpa.astro.flux.sample_flux(fit, data, model,
                                              method=sherpa.astro.utils.calc_photon_flux,
@@ -14785,17 +15365,23 @@ class Session(sherpa.ui.utils.Session):
                                              num=num, lo=lo, hi=hi,
                                              numcores=numcores,
                                              samples=scales, clip=clip,
-                                             rng=self.get_rng())
+                                             rng=self.get_rng(),
+                                             est_method_args=est_method_args)
 
-    def sample_energy_flux(self, lo=None, hi=None,
-                           id: Optional[IdType] = None,
-                           num=1,
-                           scales=None, correlated=False,
-                           numcores=None,
-                           bkg_id: Optional[IdType] = None,
+    def sample_energy_flux(self,
+                           lo: float | None = None,
+                           hi: float | None = None,
+                           id: IdType | None = None,
+                           num: int = 1,
+                           scales: np.ndarray | None = None,
+                           correlated: bool = False,
+                           numcores: int | None = None,
+                           bkg_id: IdType | None = None,
                            model=None,
-                           otherids: Sequence[IdType] = (),
-                           clip='hard'):
+                           otherids: IdTypes = (),
+                           clip: ClipValue = 'hard',
+                           est_method_args: PrefsType | None = None
+                           ) -> np.ndarray:
         """Return the energy flux distribution of a model.
 
         For each iteration, draw the parameter values of the model
@@ -14803,6 +15389,9 @@ class Session(sherpa.ui.utils.Session):
         model over the given range (the flux). The return array
         contains the flux and parameter values for each iteration.
         The units for the flux are as returned by `calc_energy_flux`.
+
+        .. versionchanged:: 4.19.0
+           The routine now accepts the est_method_args parameter.
 
         .. versionchanged:: 4.16.0
            The random number generation is now controlled by the
@@ -14854,7 +15443,7 @@ class Session(sherpa.ui.utils.Session):
            The identifier of the background component to use. This
            should only be set when the line to be measured is in the
            background model.
-        model : model, optional
+        model : Model, optional
            The model to integrate. If left as `None` then the source
            model for the dataset will be used. This can be used to
            calculate the unabsorbed flux, as shown in the examples.
@@ -14870,10 +15459,12 @@ class Session(sherpa.ui.utils.Session):
             clipping. The last column in the returned arrays indicates
             if the row had any clipped parameters (even when clip is
             set to 'none').
+        est_method_args
+           Any extra configuration for the error estimation class.
 
         Returns
         -------
-        vals
+        vals : ndarray
            The return array has the shape ``(num, N+2)``, where ``N``
            is the number of free parameters in the fit and num is the
            `num` parameter.  The rows of this array contain the flux
@@ -14885,16 +15476,9 @@ class Session(sherpa.ui.utils.Session):
 
         See Also
         --------
-        calc_photon_flux : Integrate the unconvolved source model over a pass band.
-        calc_energy_flux : Integrate the unconvolved source model over a pass band.
-        covar : Estimate the confidence intervals using the confidence method.
-        plot_cdf : Plot the cumulative density function of an array.
-        plot_pdf : Plot the probability density function of an array.
-        plot_energy_flux : Display the energy flux distribution.
-        plot_photon_flux : Display the photon flux distribution.
-        plot_trace : Create a trace plot of row number versus value.
-        sample_photon_flux : Return the flux distribution of a model.
-        sample_flux : Return the flux distribution of a model.
+        calc_photon_flux, calc_energy_flux, covar, plot_cdf, plot_pdf,
+        plot_energy_flux, plot_photon_flux, plot_trace,
+        sample_photon_flux, sample_flux
 
         Notes
         -----
@@ -15018,7 +15602,7 @@ class Session(sherpa.ui.utils.Session):
             if model is None:
                 model = self.get_bkg_source(id, bkg_id)
 
-        correlated = sherpa.utils.bool_cast(correlated)
+        correlated = bool_cast(correlated)
 
         return sherpa.astro.flux.sample_flux(fit, data, model,
                                              method=sherpa.astro.utils.calc_energy_flux,
@@ -15026,14 +15610,23 @@ class Session(sherpa.ui.utils.Session):
                                              num=num, lo=lo, hi=hi,
                                              numcores=numcores,
                                              samples=scales, clip=clip,
-                                             rng=self.get_rng())
+                                             rng=self.get_rng(),
+                                             est_method_args=est_method_args)
 
-    def sample_flux(self, modelcomponent=None, lo=None, hi=None,
-                    id: Optional[IdType] = None,
-                    num=1, scales=None, correlated=False,
-                    numcores=None,
-                    bkg_id: Optional[IdType] = None,
-                    Xrays=True, confidence=68):
+    def sample_flux(self,
+                    modelcomponent=None,
+                    lo: float | None = None,
+                    hi: float | None = None,
+                    id: IdType | None = None,
+                    num: int = 1,
+                    scales: np.ndarray | None = None,
+                    correlated: bool = False,
+                    numcores: int | None = None,
+                    bkg_id: IdType | None = None,
+                    Xrays: bool = True,
+                    confidence: float = 68,
+                    est_method_args: PrefsType | None = None
+                    ):
         """Return the flux distribution of a model.
 
         For each iteration, draw the parameter values of the model
@@ -15042,6 +15635,9 @@ class Session(sherpa.ui.utils.Session):
         and sum the model over the given range (the flux). Return the
         parameter values used, together with the median, upper, and
         lower quantiles of the flux distribution.
+
+        .. versionchanged:: 4.19.0
+           The routine now accepts the est_method_args parameter.
 
         .. versionchanged:: 4.16.0
            The random number generation is now controlled by the
@@ -15104,6 +15700,8 @@ class Session(sherpa.ui.utils.Session):
            The confidence level for the upper and lower values, as a
            percentage (0 to 100). The default is 68, so as to return
            the one-sigma range.
+        est_method_args
+           Any extra configuration for the error estimation class.
 
         Returns
         -------
@@ -15224,7 +15822,7 @@ class Session(sherpa.ui.utils.Session):
             except IdentifierErr:
                 raise IdentifierErr('Please use calc_energy_flux as set_full_model was used') from None
 
-        correlated = sherpa.utils.bool_cast(correlated)
+        correlated = bool_cast(correlated)
 
         # Why is this +1? The original comment was
         # "num+1 cause sample energy flux is under-reporting its result?"
@@ -15246,26 +15844,44 @@ class Session(sherpa.ui.utils.Session):
                                               scales=scales, clip='soft',
                                               correlated=correlated,
                                               numcores=numcores,
-                                              bkg_id=bkg_id)
+                                              bkg_id=bkg_id,
+                                              est_method_args=est_method_args)
 
         return sherpa.astro.flux.calc_sample_flux(lo=lo, hi=hi,
                                                   fit=fit, data=data, samples=samples,
                                                   modelcomponent=modelcomponent,
                                                   confidence=confidence)
 
-    def eqwidth(self, src, combo,
-                id: Optional[IdType] = None,
-                lo=None, hi=None,
-                bkg_id: Optional[IdType] = None,
-                error=False, params=None,
-                otherids: Sequence[IdType] = (),
-                niter=1000,
-                covar_matrix=None):
+    def eqwidth(self,
+                src,
+                combo,
+                id: IdType | None = None,
+                lo=None,
+                hi=None,
+                bkg_id: IdType | None = None,
+                error: bool = False,
+                params: np.ndarray | None = None,
+                otherids: IdTypes = (),
+                niter: int = 1000,
+                covar_matrix: np.ndarray | None = None
+                ):
         """Calculate the equivalent width of an emission or absorption line.
 
-        The `equivalent width <https://en.wikipedia.org/wiki/Equivalent_width>`_
-        is calculated in the selected units
-        for the data set (which can be retrieved with `get_analysis`).
+        The equivalent width (EW) is calculated following `George &
+        Fabian (1991)
+        <https://ui.adsabs.harvard.edu/abs/1991MNRAS.249..352G/abstract>`_
+        as "(combo - src) / src". As combo is assumed to be the
+        continuum model (src) combined with the source model,
+        e.g. "src + line", then this is equivalent to "line / src".
+        This means that emission lines have a positive EW and
+        absorption lines a negative EW.
+
+        .. versionchanged:: 4.18.0
+           If ``covar_matrix`` is left unset then the covariance
+           matrix is now always re-calculated. This means that `covar`
+           is no-longer needed to be called before this routine. The
+           error analysis now correctly handles the case when
+           ``otherids`` is not empty.
 
         .. versionchanged:: 4.16.0
            The random number generation is now controlled by the
@@ -15310,8 +15926,8 @@ class Session(sherpa.ui.utils.Session):
         niter : int, optional
            The number of draws to use. The default is ``1000``.
         covar_matrix : 2D array, optional
-           The covariance matrix to use. If ``None`` then the
-           result from `get_covar_results().extra_output` is used.
+           The covariance matrix to use. If ``None`` then the matrix
+           is calculated for the dataset given by the ``id`` argument.
 
         Returns
         -------
@@ -15340,13 +15956,13 @@ class Session(sherpa.ui.utils.Session):
         >>> set_source(powlaw1d.cont + gauss1d.line)
         >>> set_analysis('wavelength')
         >>> fit()
-        >>> eqwidth(cont, cont+line)
+        >>> eqwidth(cont, cont + line)
         2.1001988282497308
 
-        The calculation is restricted to the range 20 to 20
+        The calculation is restricted to the range 20 to 24
         Angstroms.
 
-        >>> eqwidth(cont, cont+line, lo=20, hi=24)
+        >>> eqwidth(cont, cont + line, lo=20, hi=24)
         1.9882824973082310
 
         The calculation is done for the background model of
@@ -15354,12 +15970,13 @@ class Session(sherpa.ui.utils.Session):
         are whatever the analysis setting for this data set id).
 
         >>> set_bkg_source(2, const1d.flat + gauss1d.bline)
-        >>> eqwidth(flat, flat+bline, id=2, bkg_id=1, lo=0.5, hi=2)
+        >>> eqwidth(flat, flat + bline, id=2, bkg_id=1, lo=0.5, hi=2)
         0.45494599793003426
 
         With the `error` flag set to `True`, the return value is
         enhanced with extra information, such as the median and
-        one-sigma ranges on the equivalent width::
+        one-sigma ranges on the equivalent width. These values can be
+        displayed with Sherpa plotting commands.
 
         >>> res = eqwidth(p1, p1 + g1, error=True)
         >>> ewidth = res[0]  # the median equivalent width
@@ -15367,91 +15984,110 @@ class Session(sherpa.ui.utils.Session):
         >>> errhi = res[2]   # the one-sigma upper limit
         >>> pars = res[3]    # the parameter values used
         >>> ews = res[4]     # array of eq. width values
+        >>> plot_pdf(ews)    # probability density
+        >>> plot_cdf(ews)    # cumulative distribution
 
-        which can be used to display the probability density or
-        cumulative distribution function of the equivalent widths::
+        Fit dataset 2, assumed to contain components ``p2`` and
+        ``g2``, calculate the covariance matrix, and then send this
+        matrix to the eqwidth call:
 
-        >>> plot_pdf(ews)
-        >>> plot_cdf(ews)
+        >>> fit(2)
+        >>> covar(2)
+        >>> cmat = get_covar_results().extra_output
+        >>> res2 = eqwidth(p2, p2 + g2, id=2, covar_matrix=cmat, error=True)
+
+        Evaluate the equivalent-width distributions using datasets 1,
+        2, and 3:
+
+        >>> res = eqwidth(p, p + g, id=1, otherids=[2,3], error=True)
 
         """
+
+        # The dataset is only used to define the grid for the model
+        # evaluation, so just use the "default" version and do not
+        # bother about multiple datasets. This could be an issue if
+        # the model evaluation should be used on an extension of the
+        # grid in this default dataset.
+        #
         data = self._get_data_or_bkg(id, bkg_id)
 
-        ####################################################
-        if error:
+        if not error:
+            return sherpa.astro.utils.eqwidth(data, src, combo, lo, hi)
 
-            def is_numpy_ndarray(arg, name, npars, dim1=None):
-                if not isinstance(arg, np.ndarray):
-                    msg = name + ' must be of type numpy.ndarray'
-                    raise IOErr(msg)
-                shape = arg.shape
-                if len(shape) != 2:
-                    msg = name + ' must be 2d numpy.ndarray'
-                    raise IOErr(msg)
-                if shape[0] != npars:
-                    msg = name + f' must be of dimension ({npars}, x)'
-                    raise IOErr(msg)
-                if dim1 is not None:
-                    if shape[1] != npars:
-                        msg = name + f' must be of dimension ({npars}, {npars})'
-                        raise IOErr(msg)
+        def is_numpy_ndarray2d(arg, name, npars, square=False):
+            if not isinstance(arg, np.ndarray):
+                msg = name + ' must be of type numpy.ndarray'
+                raise IOErr(msg)
+            shape = arg.shape
+            if len(shape) != 2:
+                msg = name + ' must be 2d numpy.ndarray'
+                raise IOErr(msg)
+            if shape[0] != npars:
+                msg = name + f' must be of dimension ({npars}, x)'
+                raise IOErr(msg)
+            if square and shape[1] != npars:
+                msg = name + f' must be of dimension ({npars}, {npars})'
+                raise IOErr(msg)
 
-            _, fit = self._get_fit(id)
-            fit_results = self.get_fit_results()
-            parnames = fit_results.parnames
-            npar = len(parnames)
-            orig_par_vals = np.array(fit_results.parvals)
+        # Since estmethod is not set it defaults to Covariance.
+        _, fit = self._get_fit(id, otherids=otherids)
+        fit_results = self.get_fit_results()
+        parnames = fit_results.parnames
+        npar = len(parnames)
+        orig_par_vals = np.array(fit_results.parvals)
 
-            if params is None:
-                # run get_draws or normal distribution depending on fit stat
-                if covar_matrix is None:
-                    try:
-                        # check just in case usr has run covar()
-                        covar_results = self.get_covar_results()
-                        covar_matrix = covar_results.extra_output
-                    except sherpa.utils.err.SessionErr:
-                        # usr has not run covar, will have to run it
-                        covar_matrix = fit.est_errors().extra_output
-                is_numpy_ndarray(covar_matrix, 'covar_matrix', npar, npar)
+        if params is None:
+            # run get_draws or normal distribution depending on fit stat
+            if covar_matrix is None:
+                # Calculate the covariance matrix.
+                covar_matrix = fit.est_errors().extra_output
 
-                # Have enough stuff to generate samples
-                if isinstance(self._current_stat, (Cash, CStat, WStat)):
-                    _, _, params = \
-                        self.get_draws(id, otherids=otherids, niter=niter,
-                                       covar_matrix=covar_matrix)
-                else:
-                    sampler = NormalParameterSampleFromScaleMatrix()
-                    tmp = sampler.get_sample(fit, mycov=covar_matrix,
-                                             num=niter + 1, rng=self.get_rng())
-                    params = tmp.transpose()
+            is_numpy_ndarray2d(covar_matrix, 'covar_matrix', npar, True)
 
+            # Have enough stuff to generate samples
+            if isinstance(self._current_stat, (Cash, CStat, WStat)):
+                _, _, params = \
+                    self.get_draws(id, otherids=otherids, niter=niter,
+                                   covar_matrix=covar_matrix)
             else:
-                is_numpy_ndarray(params, 'params', npar)
+                sampler = NormalParameterSampleFromScaleMatrix()
+                tmp = sampler.get_sample(fit, mycov=covar_matrix,
+                                         num=niter + 1, rng=self.get_rng())
+                params = tmp.transpose()
 
-            mins = fit.model._get_thawed_par_mins()
-            maxs = fit.model._get_thawed_par_maxes()
-            eqw = np.zeros_like(params[0, :])
-            for params_index in range(len(params[0, :])):
-                for parnames_index, parname in enumerate(parnames):
-                    val = params[parnames_index, params_index]
-                    # Note: the normal dist does not respect the soft limits
-                    mymin = mins[parnames_index]
-                    mymax = maxs[parnames_index]
-                    val = max(mymin, min(val, mymax))
-                    self.set_par(parname, val)
-                eqw[params_index] = \
-                    sherpa.astro.utils.eqwidth(data, src, combo, lo, hi)
-            median, lower, upper = sherpa.utils.get_error_estimates(eqw)
-            fit.model.thawedpars = orig_par_vals
-            return median, lower, upper, params, eqw
+        else:
+            is_numpy_ndarray2d(params, 'params', npar)
 
-        ####################################################
-        return sherpa.astro.utils.eqwidth(data, src, combo, lo, hi)
+        thawed = fit.model.get_thawed_pars()
+        mins = [p.min for p in thawed]
+        maxs = [p.max for p in thawed]
+        eqw = np.zeros_like(params[0, :])
+        for params_index in range(len(params[0, :])):
+            # If #2335 gets fixed then we should just be able to set
+            # fit.model.thawedpars to params[:, params_index],
+            # although is the draws data guaranteed to be restricted
+            # to the soft limits?
+            #
+            for parnames_index, parname in enumerate(parnames):
+                val = params[parnames_index, params_index]
+                mymin = mins[parnames_index]
+                mymax = maxs[parnames_index]
+                self.set_par(parname, np.clip(val, mymin, mymax))
 
-    def calc_photon_flux(self, lo=None, hi=None,
-                         id: Optional[IdType] = None,
-                         bkg_id: Optional[IdType] = None,
-                         model=None):
+            eqw[params_index] = \
+                sherpa.astro.utils.eqwidth(data, src, combo, lo, hi)
+
+        median, lower, upper = get_error_estimates(eqw)
+        fit.model.thawedpars = orig_par_vals
+        return median, lower, upper, params, eqw
+
+    def calc_photon_flux(self,
+                         lo=None,
+                         hi=None,
+                         id: IdType | None = None,
+                         bkg_id: IdType | None = None,
+                         model=None
+                         ):
         """Integrate the unconvolved source model over a pass band.
 
         Calculate the integral of S(E) over a pass band, where S(E) is
@@ -15475,7 +16111,7 @@ class Session(sherpa.ui.utils.Session):
         bkg_id : int, str, or None, optional
            If set, use the model associated with the given background
            component rather than the source model.
-        model : model, optional
+        model : Model, optional
            The model to integrate. If left as `None` then the source
            model for the dataset will be used. This can be used to
            calculate the unabsorbed flux, as shown in the examples.
@@ -15490,12 +16126,8 @@ class Session(sherpa.ui.utils.Session):
 
         See Also
         --------
-        calc_data_sum : Sum up the observed counts over a pass band.
-        calc_model_sum : Sum up the fitted model over a pass band.
-        calc_energy_flux : Integrate the unconvolved source model over a pass band.
-        calc_source_sum: Sum up the source model over a pass band.
-        set_analysis : Set the units used when fitting and displaying spectral data
-        set_model : Set the source model expression for a data set.
+        calc_data_sum, calc_model_sum, calc_energy_flux,
+        calc_source_sum, set_analysis, set_model
 
         Notes
         -----
@@ -15569,10 +16201,13 @@ class Session(sherpa.ui.utils.Session):
 
         return sherpa.astro.utils.calc_photon_flux(data, model, lo, hi)
 
-    def calc_energy_flux(self, lo=None, hi=None,
-                         id: Optional[IdType] = None,
-                         bkg_id: Optional[IdType] = None,
-                         model=None):
+    def calc_energy_flux(self,
+                         lo=None,
+                         hi=None,
+                         id: IdType | None = None,
+                         bkg_id: IdType | None = None,
+                         model=None
+                         ):
         """Integrate the unconvolved source model over a pass band.
 
         Calculate the integral of E * S(E) over a pass band, where E
@@ -15597,7 +16232,7 @@ class Session(sherpa.ui.utils.Session):
         bkg_id : int, str, or None, optional
            If set, use the model associated with the given background
            component rather than the source model.
-        model : model, optional
+        model : Model, optional
            The model to integrate. If left as `None` then the source
            model for the dataset will be used. This can be used to
            calculate the unabsorbed flux, as shown in the examples.
@@ -15612,12 +16247,8 @@ class Session(sherpa.ui.utils.Session):
 
         See Also
         --------
-        calc_data_sum : Sum up the data values over a pass band.
-        calc_model_sum : Sum up the fitted model over a pass band.
-        calc_source_sum: Sum up the source model over a pass band.
-        calc_photon_flux : Integrate the unconvolved source model over a pass band.
-        set_analysis : Set the units used when fitting and displaying spectral data
-        set_model : Set the source model expression for a data set.
+        calc_data_sum, calc_model_sum, calc_source_sum,
+        calc_photon_flux, set_analysis, set_model
 
         Notes
         -----
@@ -15689,9 +16320,12 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-TODO: how do lo/hi limits interact with bin edges;
     # is it all in or partially in or ...
-    def calc_data_sum(self, lo=None, hi=None,
-                      id: Optional[IdType] = None,
-                      bkg_id: Optional[IdType] = None):
+    def calc_data_sum(self,
+                      lo=None,
+                      hi=None,
+                      id: IdType | None = None,
+                      bkg_id: IdType | None = None
+                      ):
         """Sum up the data values over a pass band.
 
         This function is for one-dimensional data sets: use
@@ -15784,8 +16418,8 @@ class Session(sherpa.ui.utils.Session):
     # leave here.
     #
     def calc_model(self,
-                   id: Optional[IdType] = None,
-                   bkg_id: Optional[IdType] = None
+                   id: IdType | None = None,
+                   bkg_id: IdType | None = None
                    ) -> tuple[tuple[np.ndarray, ...], np.ndarray]:
         """Calculate the per-bin model values.
 
@@ -15909,8 +16543,8 @@ class Session(sherpa.ui.utils.Session):
     # leave here.
     #
     def calc_source(self,
-                   id: Optional[IdType] = None,
-                   bkg_id: Optional[IdType] = None
+                   id: IdType | None = None,
+                   bkg_id: IdType | None = None
                    ) -> tuple[tuple[np.ndarray, ...], np.ndarray]:
         """Calculate the per-bin source values.
 
@@ -16032,9 +16666,12 @@ class Session(sherpa.ui.utils.Session):
     #           to show the difference between calc_model_sum and
     #           calc_source_sum
     #
-    def calc_model_sum(self, lo=None, hi=None,
-                       id: Optional[IdType] = None,
-                       bkg_id: Optional[IdType] = None):
+    def calc_model_sum(self,
+                       lo=None,
+                       hi=None,
+                       id: IdType | None = None,
+                       bkg_id: IdType | None = None
+                       ):
         """Sum up the fitted model over a pass band.
 
         Sum up M(E) over a range of bins, where M(E) is the per-bin model
@@ -16139,7 +16776,8 @@ class Session(sherpa.ui.utils.Session):
 
     def calc_data_sum2d(self,
                         reg=None,
-                        id: Optional[IdType] = None):
+                        id: IdType | None = None
+                        ):
         """Sum up the data values of a 2D data set.
 
         This function is for two-dimensional data sets: use
@@ -16216,8 +16854,10 @@ class Session(sherpa.ui.utils.Session):
     #           and change the model (to a non-flat distribution, otherwise
     #           the PSF doesn't really help)
     # DOC-TODO: this needs testing as doesn't seem to be working for me
-    def calc_model_sum2d(self, reg=None,
-                         id: Optional[IdType] = None):
+    def calc_model_sum2d(self,
+                         reg=None,
+                         id: IdType | None = None
+                         ):
         """Sum up the convolved model for a 2D data set.
 
         This function is for two-dimensional data sets: use
@@ -16295,8 +16935,10 @@ class Session(sherpa.ui.utils.Session):
         model = self.get_model(id)
         return sherpa.astro.utils.calc_model_sum2d(data, model, reg)
 
-    def calc_source_sum2d(self, reg=None,
-                          id: Optional[IdType] = None):
+    def calc_source_sum2d(self,
+                          reg=None,
+                          id: IdType | None = None
+                          ):
         """Sum up the unconvolved model for a 2D data set.
 
         This function is for two-dimensional data sets: use
@@ -16374,9 +17016,12 @@ class Session(sherpa.ui.utils.Session):
         src = self.get_source(id)
         return sherpa.astro.utils.calc_model_sum2d(data, src, reg)
 
-    def calc_source_sum(self, lo=None, hi=None,
-                        id: Optional[IdType] = None,
-                        bkg_id: Optional[IdType] = None):
+    def calc_source_sum(self,
+                        lo=None,
+                        hi=None,
+                        id: IdType | None = None,
+                        bkg_id: IdType | None = None
+                        ):
         """Sum up the source model over a pass band.
 
         Sum up S(E) over a range of bins, where S(E) is the per-bin model
@@ -16486,12 +17131,18 @@ class Session(sherpa.ui.utils.Session):
 
     # DOC-TODO: no reason can't k-correct wavelength range,
     # but need to work out how to identify the units
-    def calc_kcorr(self, z, obslo, obshi, restlo=None, resthi=None,
-                   id: Optional[IdType] = None,
-                   bkg_id: Optional[IdType] = None):
+    def calc_kcorr(self,
+                   z,
+                   obslo,
+                   obshi,
+                   restlo=None,
+                   resthi=None,
+                   id: IdType | None = None,
+                   bkg_id: IdType | None = None
+                   ):
         """Calculate the K correction for a model.
 
-        The K correction ([1], [2], [3], [4]) is the numeric
+        The K correction ([1]_, [2]_, [3]_, [4]_) is the numeric
         factor applied to measured energy fluxes in an observed
         energy band to estimate the flux in a given rest-frame
         energy band. It accounts for the change in spectral energy
@@ -16555,16 +17206,16 @@ class Session(sherpa.ui.utils.Session):
         References
         ----------
 
-        1. `"The K correction", Hogg, D.W., et al. <https://arxiv.org/abs/astro-ph/0210394>`_
+        .. [1] `"The K correction", Hogg, D.W., et al. <https://arxiv.org/abs/astro-ph/0210394>`_
 
-        2. `Appendix B of Jones et al. 1998, ApJ, vol 495,
+        .. [2] `Appendix B of Jones et al. 1998, ApJ, vol 495,
            p. 100-114 <https://adsabs.harvard.edu/abs/1998ApJ...495..100J>`_
 
-        3. `"K and evolutionary corrections from UV to IR",
+        .. [3] `"K and evolutionary corrections from UV to IR",
            Poggianti, B.M., A&AS, 1997, vol 122, p. 399-407.
            <https://adsabs.harvard.edu/abs/1997A%26AS..122..399P>`_
 
-        4. `"Galactic evolution and cosmology - Probing the
+        .. [4] `"Galactic evolution and cosmology - Probing the
            cosmological deceleration parameter", Yoshii, Y. &
            Takahara, F., ApJ, 1988, vol 326, p. 1-18.
            <https://adsabs.harvard.edu/abs/1988ApJ...326....1Y>`_
@@ -16665,9 +17316,7 @@ class Session(sherpa.ui.utils.Session):
             warning("XSPEC support is not available")
             return
 
-        # Very similar to the XSPEC "show abund" format, except that
-        # we do not have the "documentation" for the abundance table.
-        # This can be added but needs changes to the _xspec module.
+        # Very similar to the XSPEC "show abund" format.
         #
         lines = ["Solar Abundance Table:",
                  f"{xspec.get_xsabund():4s}  {xspec.get_xsabund_doc()}",
@@ -16685,22 +17334,37 @@ class Session(sherpa.ui.utils.Session):
 
         send_to_pager("\n".join(lines), outfile, clobber)
 
-    ###########################################################################
-    # Session Text Save Function
-    ###########################################################################
-
-    def save_all(self, outfile=None, clobber=False) -> None:
+    def save_all(self,
+                 outfile=None,
+                 clobber: bool = False,
+                 auto_load: bool = True
+                 ) -> None:
         """Save the information about the current session to a text file.
 
         This differs to the `save` command in that the output is human
-        readable. Three consequences are:
+        readable, which means:
 
-         1. numeric values may not be recorded to their full precision
+         1. it is possible to read and edit the output of `save_all`,
 
-         2. data sets are not included in the file
+         2. numeric values may not be recorded to their full precision,
 
-         3. some settings and values may not be recorded (such as
+         3. data sets are not included in the file (e.g. the commmand
+            ``load_pha("src.pi")`` requires the file src.pi, and any
+            associated files, to exist),
+
+         4. and some settings and values may not be recorded (such as
             header information).
+
+        .. versionchanged:: 4.19.0
+           PSF models now also save the radial and norm parameters, if
+           available.
+
+        .. versionchanged:: 4.18.0
+           Handling of PHA data has been improved, and the output now
+           defaults to not including automatically-loaded ancillary
+           files (such as background and responses). Set the
+           ``auto_load`` flag to False to add these commands back to
+           the save file (and match previous versions).
 
         .. versionchanged:: 4.17.0
            The file will now contain a `set_default_id` call if the
@@ -16726,8 +17390,13 @@ class Session(sherpa.ui.utils.Session):
         clobber : bool, optional
            If `outfile` is a filename, then this flag controls
            whether an existing file can be overwritten (``True``)
-           or if it raises an exception (``False``, the default
+           orysif it raises an exception (``False``, the default
            setting).
+        auto_load : bool, optional
+           If set to ``False`` then automatically-loaded PHA files,
+           such as backgrounds, ARFS, and RMFs, will be included in
+           the output with `load_arf`, `load_rmf`, and `load_bkg`
+           calls.
 
         Raises
         ------
@@ -16736,28 +17405,43 @@ class Session(sherpa.ui.utils.Session):
 
         See Also
         --------
-        save : Save the current Sherpa session to a file.
-        restore : Load in a Sherpa session from a file.
+        save, restore
 
         Notes
         -----
 
         This command will create a series of commands that restores
-        the current Sherpa set up. It does not save the set of commands
-        used. Not all Sherpa settings are saved. Items not fully restored
-        include:
-
-        - grating data is not guaranteed to be restored correctly,
+        the current Sherpa set up. It does not save the original set
+        of commands used, and not all Sherpa settings are saved. Items
+        not fully restored include:
 
         - data changed from the version on disk - e.g. by calls to
           `set_counts` - will not be restored correctly,
 
-        - any optional keywords to commands such as `load_data`
-          or `load_pha`,
+        - any optional keywords to commands such as `load_data`,
 
         - user models may not be restored correctly,
 
         - and only a subset of Sherpa commands are saved.
+
+        The `save` command can also be used for storing a Sherpa
+        session and avoids some of these issues. However, it is not
+        recommended if the session is likely to be restored with newer
+        versions of Sherpa. It is suggested that the output of both
+        should be checked when the output may be used long term.
+
+        Using the output of `save_all` depends on what interpreter is
+        being used. If it is IPython then the ``%run`` `command
+        <https://ipython.org/ipython-doc/3/interactive/magics.html#magic-run>`_
+        can be used. So, if ``save_all("save.out")`` was used then the
+        output file can be loaded with:
+
+            %run -i save.out
+
+        When using the Python interactive environment the following
+        can be used:
+
+            exec(open("save.out").read())
 
         Examples
         --------
@@ -16781,17 +17465,25 @@ class Session(sherpa.ui.utils.Session):
         from sherpa.astro.ui import *
         ...
 
+        The two files should re-create the same session but
+        restore2.py will include lines such as load_arf and load_bkg
+        that are not necessary, as Sherpa will load them due to the
+        ANCRFILE, BACKFILE, and RESPFILE keywords in the PHA file(s).
+
+        >>> save_all("restore1.py")
+        >>> save_all("restore2.py", auto_load=False)
+
         """
 
         if _is_str(outfile):
             if os.path.isfile(outfile):
-                if sherpa.utils.bool_cast(clobber):
+                if bool_cast(clobber):
                     os.remove(outfile)
                 else:
                     raise IOErr('filefound', outfile)
 
             with open(outfile, 'w', encoding="UTF-8") as fh:
-                serialize.save_all(self, fh)
+                serialize.save_all(self, fh, auto_load=auto_load)
 
         else:
             if outfile is not None:
@@ -16799,4 +17491,4 @@ class Session(sherpa.ui.utils.Session):
             else:
                 fh = sys.stdout
 
-            serialize.save_all(self, fh)
+            serialize.save_all(self, fh, auto_load=auto_load)

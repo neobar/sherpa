@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2024
+#  Copyright (C) 2024-2025
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -26,7 +26,8 @@ in Python matures.
 
 """
 
-from typing import Callable, Sequence, Union
+from collections.abc import Callable, Sequence
+from typing import Any, Concatenate, ParamSpec, Protocol, TypeAlias
 
 import numpy as np
 
@@ -36,25 +37,50 @@ import numpy as np
 # minimum.
 #
 
+P = ParamSpec('P')
+
 # Represent identifiers; mainly used in the UI code.
 #
-IdType = Union[int, str]
+IdType = int | str
+"""Identify a dataset by name (an integer or string)."""
+
+IdTypes: TypeAlias = Sequence[IdType]
+"""Represent multiple dataset identifiers."""
 
 # Try to be generic when using arrays as input or output. There is no
 # attempt to encode the data type or shape for ndarrays at this time.
 #
-ArrayType = Union[Sequence[float], np.ndarray]
+ArrayType = Sequence[float] | np.ndarray
+
+# Return the statistic and a per-bin value.
+#
+StatResults = tuple[float, np.ndarray]
 
 # Represent statistic evaluation.
 #
-# Ideally the callable routines would be labelled as accepting
-# [ArrayType] and return np.ndarray, but we do not enforce this yet
-# (and it is not entirely clear whether the stat functions may accept
-# multiple arguments).
+StatFunc = Callable[[ArrayType], StatResults]
+
+# What is the best typing rule here?
 #
-StatErrFunc = Callable[..., ArrayType]
-StatResults = tuple[float, np.ndarray]
-StatFunc = Callable[..., StatResults]
+StatErrFunc = Callable[[ArrayType], ArrayType]
+
+# What do the optimization functions return?
+#
+OptReturn = tuple[bool,            # did the optimiser succeed
+                  np.ndarray,      # final parameter values
+                  float,           # final statistic value
+                  str,             # message
+                  dict[str, Any]]  # information to pass back
+
+# The optimizers are sent the statistic, data, and other
+# arguments, and return OptReturn.
+#
+OptFunc = Callable[Concatenate[StatFunc,
+                               ArrayType,  # starting position
+                               ArrayType,  # minimum values
+                               ArrayType,  # maximum values
+                               P],
+                   OptReturn]
 
 
 # Represent model evaluation. Using a Protocol may be better, but
@@ -65,3 +91,21 @@ StatFunc = Callable[..., StatResults]
 # - models could return a sequence rather than a ndarray
 #
 ModelFunc = Callable[..., ArrayType]
+
+
+# Fit-like function used by both the optimisation and fit modules.
+#
+class FitFunc(Protocol):
+    def __call__(self,
+                 statfunc: StatFunc,
+                 pars: ArrayType,
+                 parmins: ArrayType,
+                 parmaxes: ArrayType,
+                 statargs: Any = None,
+                 statkwargs: Any = None
+                 ) -> OptReturn:
+        ...
+
+# Represent "preferences" as a dictionary of string keywords.
+#
+PrefsType = dict[str, Any]

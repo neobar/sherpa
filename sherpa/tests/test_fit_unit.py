@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2016, 2018, 2020 - 2024
+#  Copyright (C) 2016, 2018, 2020 - 2025
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -103,7 +103,7 @@ from sherpa.astro.instrument import create_delta_rmf
 from sherpa.models.model import SimulFitModel
 from sherpa.models.basic import Const1D, Const2D, Gauss1D, Polynom1D,\
     Scale1D, StepLo1D
-from sherpa.utils.err import DataErr, EstErr, FitErr, StatErr
+from sherpa.utils.err import DataErr, EstErr, FitErr, StatErr, SherpaErr
 from sherpa.utils import poisson_noise
 
 from sherpa.stats import LeastSq, Chi2, Chi2Gehrels, Chi2DataVar, \
@@ -1876,22 +1876,22 @@ def test_fit_single(stat, usestat, usesys, finalstat):
     assert fr.statval == pytest.approx(finalstat, rel=7e-5)
 
 
-@pytest.mark.parametrize("stat,usestat,usesys,finalstat", [
-    (LeastSq, False, False, fit_lsq),
-    (Chi2, True, True, fit_chi2_tt),
-    (Chi2Gehrels, True, True, fit_chi2_tt),
-    (Chi2Gehrels, False, False, fit_gehrels_ff),
-    (Chi2XspecVar, False, True, fit_xvar_ft),
-    (Chi2ConstVar, False, True, fit_cvar_ft),
-    (Chi2ModVar, True, True, fit_mvar_xt),
-    (Chi2ModVar, True, False, fit_mvar_xf),
-    (Chi2ModVar, False, False, fit_mvar_xf),
-    (Chi2ModVar, False, True, fit_mvar_xt),
+@pytest.mark.parametrize("stat,usestat,usesys,finalstat,rel", [
+    (LeastSq, False, False, fit_lsq, 1e-6),
+    (Chi2, True, True, fit_chi2_tt, 1e-6),
+    (Chi2Gehrels, True, True, fit_chi2_tt, 1e-6),
+    (Chi2Gehrels, False, False, fit_gehrels_ff, 1e-6),
+    (Chi2XspecVar, False, True, fit_xvar_ft, 1e-6),
+    (Chi2ConstVar, False, True, fit_cvar_ft, 1e-6),
+    (Chi2ModVar, True, True, fit_mvar_xt, 1e-6),
+    (Chi2ModVar, True, False, fit_mvar_xf, 1e-6),
+    (Chi2ModVar, False, False, fit_mvar_xf, 1e-6),
+    (Chi2ModVar, False, True, fit_mvar_xt, 1e-6),
 
-    (Cash, True, True, fit_cash),
-    (CStat, True, True, fit_cstat),
+    (Cash, True, True, fit_cash, 1e-6),
+    (CStat, True, True, fit_cstat, 2e-4),  # This tests gives different results on Linux and ARM
 ])
-def test_fit_single_nm(stat, usestat, usesys, finalstat):
+def test_fit_single_nm(stat, usestat, usesys, finalstat, rel):
     """Check that the fit method works: single dataset, successful fit, simplex
 
     Test several cases from test_fit_single but using the
@@ -1903,7 +1903,7 @@ def test_fit_single_nm(stat, usestat, usesys, finalstat):
     fit.method = NelderMead()
     fr = fit.fit()
     assert fr.succeeded
-    assert fr.statval == pytest.approx(finalstat)
+    assert fr.statval == pytest.approx(finalstat, rel=rel)
 
 
 # Since the background is being ignored in this fit (except for
@@ -3137,6 +3137,30 @@ def test_fit_outfile_simple_check_stringio(check_str):
                ""])
 
 
+def test_fit_record_steps():
+    """Check if we record the values of the parameters at each step.
+
+    """
+    data = make_data(Data1D)
+    mdl = Const1D("mx")
+    fit = Fit(data, mdl, stat=Cash())
+    fitres = fit.fit()
+    assert fitres.record_steps is None
+
+    mdl.reset()
+    fitres = fit.fit(record_steps=True)
+
+    expected_stat = [6.0, 6.0, 5.995167, -3.230695, -3.232515, -4.073187,
+                     -4.073357, -4.079456, -4.079455, -4.079456, -4.079456]
+    expected_c0 = [1.0, 1.0, 1.000345, 2.454143, 2.454991, 3.250567,
+                     3.251690, 3.333285, 3.334435, 3.333329, 3.333329]
+
+    assert fitres.record_steps['nfev'] == pytest.approx([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    assert fitres.record_steps['statistic'] == pytest.approx(expected_stat)
+    assert fitres.record_steps['mx.c0'] == pytest.approx(expected_c0)
+    assert len(fitres.record_steps.dtype) == 3
+
+
 @pytest.fixture
 def setup_ldata():
     """Create the data for the GAUSS1D linked-parameter test."""
@@ -3354,3 +3378,91 @@ def test_repeated_model_expression(setup_ldata):
     # Just as a safety check
     assert mdl1.fwhm.val == pytest.approx(LPAR_FWHM)
     assert mdl1.ampl.val == pytest.approx(LPAR_AMPL / 2)
+
+
+@pytest.mark.parametrize("arg,value",
+                         [("maxiters", 0),
+                          ("maxiters", 2.3),
+                          ("maxiters", "2"),
+                          ("hrej", "2.3"),
+                          ("hrej", 0),
+                          ("lrej", "2.3"),
+                          ("lrej", 0),
+                          ("grow", "2"),
+                          ("grow", 2.0),
+                          ("grow", -5)
+                          ])
+def test_sigmarej_invalid_argument(arg, value):
+    """Check we error out.
+
+    Note that at present the error message is uninformative.
+    """
+
+    x = np.linspace(0, 30, 7)
+    y = np.asarray([8.722, 21.012, 30.780, 40.920, 22.84, 59.34, 68.20])
+    dy = np.ones(x.size) * 1.2
+
+    data = Data1D('idata', x, y, staterror=dy)
+
+    mdl = Polynom1D("poly")
+    mdl.c1.frozen = False
+
+    iopts = {'name': 'sigmarej', 'maxiters': 5,
+             'hrej': 3, 'lrej': 3, 'grow': 0}
+    iopts[arg] = value
+    f = Fit(data, mdl, itermethod_opts=iopts)
+    with pytest.raises(SherpaErr,
+                       match="^Generic Error$"):
+        f.fit()
+
+
+def test_change_opt_method_after_fit_object_creation():
+    """Check we can change the method after creating the fit object?
+
+    This is a regression test for issue #2296.
+
+    """
+    data = Data1D('data1', x=np.arange(5),
+                  y=[3.4, 3.6, 3.3, 3.5, 3.4],
+                  staterror=[0.1, 0.2, 0.14, 0.09, 0.1])
+    model = Const1D('model')
+
+    fitter = Fit(data=data, model=model, method=NelderMead())
+    res_nm = fitter.fit()
+    assert fitter.method == fitter._iterfit.method
+
+    fitter.method = MonCar()
+    model.reset()
+    res_mc = fitter.fit()
+    assert fitter.method == fitter._iterfit.method
+    # While both converge, the output message is different.
+    assert res_nm != res_mc
+    assert res_nm.nfev != res_mc.nfev
+
+
+def test_change_stat_after_fit_object_creation():
+    """Check we can change the method after creating the fit object?
+
+    This is a regression test for issue #2063.
+
+    """
+    data = Data1D('data1', x=np.arange(5),
+                  y=[4,5,2,3,5],
+                  staterror=[0.1, 0.2, 0.14, 0.09, 0.1])
+    model = Const1D('model')
+
+    lsstat = LeastSq()
+    fitter = Fit(data=data, model=model, stat=lsstat)
+    res_ls = fitter.fit()
+    assert fitter.stat == lsstat
+    assert fitter.stat == fitter._iterfit.stat
+
+    chigstat = Chi2Gehrels()
+    fitter.stat = chigstat
+    model.reset()
+    res_chig = fitter.fit()
+    assert fitter.stat == chigstat
+    assert fitter.stat == fitter._iterfit.stat
+    # While both converge, the statval is obviously different.
+    assert res_ls.statval != res_chig.statval
+    assert res_ls.statname != res_chig.statname

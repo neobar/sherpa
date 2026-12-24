@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2023, 2024
+#  Copyright (C) 2023 - 2025
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -115,6 +115,11 @@ xstablemodel.mygauss
    mygauss.pos  thawed            1            0          2.4
    mygauss.norm thawed            1            0        1e+24
 
+.. testcleanup::
+
+   >>> import os
+   >>> os.remove("example.mod")
+
 Notes
 -----
 
@@ -137,14 +142,14 @@ from typing import Optional, Sequence, Union
 
 import numpy as np
 
-import sherpa
-
 from .types import HeaderItem, Header, Column, TableBlock, BlockList
 
 
 __all__ = ("BaseParam", "Param", "make_xstable_model",
            "write_xstable_model")
 
+__doctest_requires__ = {'*': ['sherpa.astro.xspec._xspec'],
+                        }
 
 @dataclass
 class BaseParam:

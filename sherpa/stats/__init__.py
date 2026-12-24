@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2009, 2015 - 2020, 2022, 2024
+#  Copyright (C) 2009, 2015-2020, 2022, 2024-2025
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -19,8 +19,9 @@
 #
 
 
+from collections.abc import Callable
 from configparser import ConfigParser
-from typing import Callable, Literal, Optional, Union
+from typing import Literal, Protocol
 import warnings
 
 import numpy as np
@@ -34,7 +35,7 @@ from sherpa.utils.types import StatFunc, StatResults
 
 from . import _statfcts  # type: ignore
 
-__all__ = ('Stat', 'Cash', 'CStat', 'LeastSq',
+__all__ = ('Stat', 'Cash', 'CStat', 'CStatNegativePenalty', 'LeastSq',
            'Chi2Gehrels', 'Chi2ConstVar', 'Chi2DataVar', 'Chi2ModVar',
            'Chi2XspecVar', 'Chi2',
            'UserStat', 'WStat')
@@ -68,7 +69,7 @@ class Stat(NoNewAttributesAfterInit):
     # the type checkers this fact without numerous asserts (which we
     # currently do).
     #
-    _calc: Optional[StatFunc] = None
+    _calc: StatFunc | None = None
 
     # Can the statistic calculate rstat and qvalue values?
     #
@@ -87,7 +88,7 @@ class Stat(NoNewAttributesAfterInit):
         return f"<{type(self).__name__} statistic instance '{self.name}'>"
 
     @staticmethod
-    def _bundle_inputs(data: Union[Data, DataSimulFit],
+    def _bundle_inputs(data: Data | DataSimulFit,
                        model: Model
                        ) -> tuple[DataSimulFit, SimulFitModel]:
         """Convert input into SimulFit instances.
@@ -186,7 +187,7 @@ class Stat(NoNewAttributesAfterInit):
                           'model expressions', nmdl)
 
     def _validate_inputs(self,
-                         data: Union[Data, DataSimulFit],
+                         data: Data | DataSimulFit,
                          model: Model
                          ) -> tuple[DataSimulFit, SimulFitModel]:
         """Ensure that the inputs are correct for the statistic.
@@ -228,9 +229,9 @@ class Stat(NoNewAttributesAfterInit):
         return data, model
 
     def _get_fit_model_data(self,
-                            data: Union[Data, DataSimulFit],
+                            data: Data | DataSimulFit,
                             model: Model
-                            ) -> tuple[tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]],
+                            ) -> tuple[tuple[np.ndarray, np.ndarray | None, np.ndarray | None],
                                        np.ndarray]:
         data, model = self._validate_inputs(data, model)
         fitdata = data.to_fit(staterrfunc=self.calc_staterror)
@@ -271,7 +272,7 @@ class Stat(NoNewAttributesAfterInit):
 
     # TODO: add *args, **kwargs?
     def calc_stat(self,
-                  data: Union[Data, DataSimulFit],
+                  data: Data | DataSimulFit,
                   model: Model
                   ) -> StatResults:
         """Return the statistic value for the data and model.
@@ -300,8 +301,7 @@ class Stat(NoNewAttributesAfterInit):
     def goodness_of_fit(self,
                         statval: float,
                         dof: int
-                        ) -> Union[tuple[Literal[None], Literal[None]],
-                                   tuple[float, float]]:
+                        ) -> tuple[Literal[None], Literal[None]] | tuple[float, float]:
         """Return the reduced statistic and q value.
 
         The reduced statisitc is conceptually simple, as it is just
@@ -379,7 +379,7 @@ class Likelihood(Stat):
                 raise FitErr('statnotforbackgsub', self.name)
 
     def _validate_inputs(self,
-                         data: Union[Data, DataSimulFit],
+                         data: Data | DataSimulFit,
                          model: Model
                          ) -> tuple[DataSimulFit, SimulFitModel]:
         data, model = super()._validate_inputs(data, model)
@@ -387,7 +387,7 @@ class Likelihood(Stat):
         return data, model
 
     def calc_stat(self,
-                  data: Union[Data, DataSimulFit],
+                  data: Data | DataSimulFit,
                   model: Model
                   ) -> StatResults:
         fitdata, modeldata = self._get_fit_model_data(data, model)
@@ -455,7 +455,7 @@ class Cash(Likelihood):
     .sherpa.rc file:
 
     - if `truncate` is `True` (the default value), then
-      `log(trunc_value)` is used whenever the data value is <= 0.  The
+      `log(trunc_value)` is used whenever the model value is <= 0.  The
       default is `trunc_value=1.0e-25`.
 
     - when `truncate` is `False` an error is raised.
@@ -465,7 +465,7 @@ class Cash(Likelihood):
 
     .. [1] "Parameter estimation in astronomy through application of
            the likelihood ratio", Cash, W. 1979, ApJ 228, 939
-           http://adsabs.harvard.edu/abs/1979ApJ...228..939C
+           https://adsabs.harvard.edu/abs/1979ApJ...228..939C
 
     """
 
@@ -528,7 +528,7 @@ class CStat(Likelihood):
     .sherpa.rc file:
 
     - if `truncate` is `True` (the default value), then
-      `log(trunc_value)` is used whenever the data value is <= 0.  The
+      `log(trunc_value)` is used whenever the model value is <= 0.  The
       default is `trunc_value=1.0e-25`.
 
     - when `truncate` is `False` an error is raised.
@@ -546,6 +546,58 @@ class CStat(Likelihood):
 
     def __init__(self, name: str = 'cstat') -> None:
         super().__init__(name=name)
+
+
+class CStatNegativePenalty(CStat):
+    """CStat with penalty for negative model values.
+
+    The Cash statistic assumes that the model evaluation is always
+    positive, as it requires evaluating the log of the model values.
+    The `CStat` class replaces any model value that is 0 or negative
+    by a small positive model (the ``trunc_value`` term).
+
+    The `CStatNegativePenalty` statistic instead applies a penalty to
+    any model evaluation that leads to model values 0 or less, and
+    this penalty increases as the values move further away from zero
+    (in `CStat` the penalty is a constant term). The aim is to guide
+    the optimizer back to models that are all positive.
+
+    The penalty term is (where M represents the model):
+
+       - (sum_j M(j))
+
+    where j represents only those model values that are 0 or less.
+
+    When the model values are positive the statistic is the same
+    as calculated by `CStat`.
+
+    .. versionadded:: 4.18.0
+
+    """
+
+    def __init__(self, name: str = 'cstatnegativepenalty') -> None:
+        super().__init__(name=name)
+
+    def _calc(self, data, model, weight, trunc_value):
+
+        if np.any(model <= 0.0) and trunc_value <= 0:
+            raise StatErr("Model values are negative and truncation value is not positive")
+
+        penalty = -np.sum(model[model < 0])
+
+        model = np.maximum(model, trunc_value)
+        d = model
+
+        # Work with subset of data where the log is valid
+        ind = data > 0
+        dint = data[ind]
+        mind = model[ind]
+        d[ind] = mind - dint + (dint * np.log(dint / mind))
+        if weight is not None:
+            d = d * weight
+
+        d *= 2
+        return d.sum() + penalty, np.sqrt(np.abs(d))
 
 
 class Chi2(Stat):
@@ -619,7 +671,7 @@ class Chi2(Stat):
         raise StatErr('chi2noerr')
 
     def calc_stat(self,
-                  data: Union[Data, DataSimulFit],
+                  data: Data | DataSimulFit,
                   model: Model
                   ) -> StatResults:
         fitdata, modeldata = self._get_fit_model_data(data, model)
@@ -631,7 +683,7 @@ class Chi2(Stat):
                           truncation_value)
 
     def calc_chisqr(self,
-                    data: Union[Data, DataSimulFit],
+                    data: Data | DataSimulFit,
                     model: Model
                     ) -> np.ndarray:
         """Return the chi-square value for each bin.
@@ -723,7 +775,7 @@ class Chi2Gehrels(Chi2):
     .. [1] "Confidence limits for small numbers of events in
            astrophysical data", Gehrels, N. 1986, ApJ, vol 303,
            p. 336-346.
-           http://adsabs.harvard.edu/abs/1986ApJ...303..336G
+           https://adsabs.harvard.edu/abs/1986ApJ...303..336G
 
     """
 
@@ -871,6 +923,22 @@ class Chi2XspecVar(Chi2):
         return _statfcts.calc_chi2xspecvar_errors(data)
 
 
+class UserStatFunc(Protocol):
+    """Represent the statfunc argument to `UserStat`."""
+
+    def __call__(self,
+                 data: np.ndarray,
+                 model: np.ndarray,
+                 staterror: np.ndarray | None = None,
+                 syserror: np.ndarray | None = None,
+                 weight: np.ndarray | None = None  # currently unused
+                 ) -> StatResults:
+        ...
+
+
+UserErrFunc = Callable[[np.ndarray], np.ndarray]
+
+
 class UserStat(Stat):
     """Support simple user-supplied statistic calculations.
 
@@ -885,9 +953,10 @@ class UserStat(Stat):
     """
 
     def __init__(self,
-                 statfunc: Optional[Callable[..., StatResults]] = None,
-                 errfunc: Optional[Callable[[np.ndarray], np.ndarray]] = None,
-                 name: str = 'userstat') -> None:
+                 statfunc: UserStatFunc | None = None,
+                 errfunc: UserErrFunc | None = None,
+                 name: str = 'userstat'
+                 ) -> None:
         self._statfuncset = False
         self._staterrfuncset = False
 
@@ -918,10 +987,14 @@ class UserStat(Stat):
         self.__dict__['errfunc'] = None
         self.__dict__.update(state)
 
-    def set_statfunc(self, func) -> None:
+    def set_statfunc(self,
+                     func: UserStatFunc | None
+                     ) -> None:
         self.statfunc = func
 
-    def set_errfunc(self, func) -> None:
+    def set_errfunc(self,
+                    func: UserErrFunc | None
+                    ) -> None:
         self.errfunc = func
 
     # This can not be @staticmethod, which means this is likely to be
@@ -934,7 +1007,7 @@ class UserStat(Stat):
         return self.errfunc(data)
 
     def calc_stat(self,
-                  data: Union[Data, DataSimulFit],
+                  data: Data | DataSimulFit,
                   model: Model
                   ) -> StatResults:
 
@@ -942,7 +1015,6 @@ class UserStat(Stat):
             raise StatErr('nostat', self.name, 'calc_stat()')
 
         fitdata, modeldata = self._get_fit_model_data(data, model)
-
         return self.statfunc(fitdata[0],
                              modeldata,
                              staterror=fitdata[1],
@@ -1019,7 +1091,7 @@ class WStat(Likelihood):
         super().__init__(name=name)
 
     def calc_stat(self,
-                  data: Union[Data, DataSimulFit],
+                  data: Data | DataSimulFit,
                   model: Model
                   ) -> StatResults:
 
@@ -1049,6 +1121,9 @@ class WStat(Likelihood):
         #
         for dset, mexpr in zip(data.datasets, model.parts):
 
+            # How best to indicate to the typing code that dset should
+            # be a DataPHA object (or the code will error out)?
+            #
             y = dset.to_fit(staterrfunc=None)[0]
             data_src.append(y)
             nelems.append(y.size)
@@ -1137,3 +1212,62 @@ class WStat(Likelihood):
         assert self._calc is not None  # for typing
         return self._calc(data_src, data_model, nelems, exp_src, exp_bkg,
                           data_bkg, backscales, truncation_value)
+
+
+# Optimisers and error estimators often need access to just one of the
+# return values from a StatFunc call (normally the statistic value,
+# but not always). The statistic functions could return a
+# more-structured result (e.g. a dict or a dataclass), but this would
+# not stop the need for some way to extract just the desired data.
+#
+# There are multiple ways of doing this - such as a class or a
+# decorator - and it's not obvious there's much of a difference.
+# Using a class currently (when supporting Python 3.10 and 3.11) has
+# advantages in expressing the type information.
+#
+class StatCallback:
+    """Return the statistic value for a set of parameters.
+
+    .. versionadded:: 4.18.0
+
+    See Also
+    --------
+    PerBinStatCallback
+
+    """
+
+    __slots__ = ("func", )
+
+    def __init__(self,
+                 func: StatFunc
+                 ) -> None:
+        self.func = func
+
+    def __call__(self,
+                 pars: np.ndarray
+                 ) -> float:
+        return self.func(pars)[0]
+
+
+class PerBinStatCallback:
+     """Return the per-bin statistic values for a set of parameters.
+
+     .. versionadded:: 4.18.0
+
+     See Also
+     --------
+     StatCallback
+
+     """
+
+     __slots__ = ("func", )
+
+     def __init__(self,
+                  func: StatFunc
+                  ) -> None:
+         self.func = func
+
+     def __call__(self,
+                  pars: np.ndarray
+                  ) -> np.ndarray:
+         return self.func(pars)[1]

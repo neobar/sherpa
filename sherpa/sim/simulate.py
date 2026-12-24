@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2010, 2016, 2019 - 2021, 2023, 2024
+#  Copyright (C) 2010, 2016, 2019-2021, 2023-2025
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -33,9 +33,8 @@ from sherpa.stats import Cash, CStat, WStat
 from sherpa.optmethods import NelderMead
 from sherpa.estmethods import Covariance
 from sherpa.fit import Fit
-from sherpa.plot import arr2str
 from sherpa.sim.sample import NormalParameterSampleFromScaleMatrix
-from sherpa.utils import NoNewAttributesAfterInit
+from sherpa.utils import NoNewAttributesAfterInit, arr2str
 from sherpa.utils.parallel import parallel_map_rng
 from sherpa.utils.random import poisson_noise
 from sherpa.utils.types import ArrayType
@@ -214,7 +213,7 @@ class LikelihoodRatioTest(NoNewAttributesAfterInit):
     References
     ----------
 
-    .. [1] http://en.wikipedia.org/wiki/Likelihood-ratio_test
+    .. [1] https://en.wikipedia.org/wiki/Likelihood-ratio_test
 
     """
 

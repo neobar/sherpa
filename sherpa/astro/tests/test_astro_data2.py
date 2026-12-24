@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2020 - 2024
+#  Copyright (C) 2020 - 2025
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -21,7 +21,10 @@
 """Continued testing of sherpa.astro.data."""
 
 import logging
+from pathlib import Path
 import pickle
+import struct
+from typing import Any
 import re
 import warnings
 
@@ -30,7 +33,7 @@ import numpy as np
 import pytest
 
 from sherpa.astro.data import DataARF, DataIMG, DataIMGInt, DataPHA, DataRMF
-from sherpa.astro.instrument import create_delta_rmf, matrix_to_rmf
+from sherpa.astro.instrument import create_arf, create_delta_rmf, matrix_to_rmf
 from sherpa.astro import io
 from sherpa.astro.io.wcs import WCS
 from sherpa.data import Data2D, Data2DInt
@@ -41,6 +44,12 @@ from sherpa.utils.err import DataErr
 from sherpa.utils.logging import SherpaVerbosity
 from sherpa.utils.testing import requires_data, requires_fits, \
     requires_group, requires_region, requires_wcs
+
+try:
+    from sherpa.astro.io import backend
+    is_crates_io = backend.name == "crates"
+except ImportError:
+    is_crates_io = False
 
 
 def test_can_not_group_ungrouped():
@@ -53,7 +62,7 @@ def test_can_not_group_ungrouped():
         pha.grouped = True
 
 
-def test_pha_get_indep_when_all_filtered():
+def test_pha_get_indep_when_all_filtered_ignore():
     """Regression test."""
 
     pha = DataPHA("pha", [1, 2, 3], [9, 7, 8])
@@ -66,7 +75,7 @@ def test_pha_get_indep_when_all_filtered():
     assert indep[0] == pytest.approx([])
 
 
-def test_pha_get_indep_when_all_filtered():
+def test_pha_get_indep_when_all_filtered_manual():
     """Regression test."""
 
     pha = DataPHA("pha", [1, 2, 3], [9, 7, 8])
@@ -97,7 +106,7 @@ def test_get_mask_is_none():
     """
     pha = DataPHA('name', [1, 2, 3], [1, 1, 1])
     assert pha.mask is True
-    assert pha.get_mask() == pytest.approx([True] * 3)
+    assert pha.get_mask() == pytest.approx(np.asarray([True] * 3))
 
 
 def test_get_mask_is_none_when_all_filtered():
@@ -275,6 +284,7 @@ def test_pha_channel_empty_remains_empty():
     assert empty.channel is None
 
 
+@requires_group
 @pytest.mark.parametrize("chans", [None, [1, 2, 3]])
 def test_pha_group_when_empty(chans):
     """A regression test."""
@@ -497,7 +507,7 @@ def test_288_a():
     # with bools the use of approx is okay (it can tell the
     # difference between 0 and 1, aka False and True).
     #
-    assert pha.mask == pytest.approx([True, False, True])
+    assert pha.mask == pytest.approx(np.asarray([True, False, True]))
 
 
 def test_288_a_energy():
@@ -525,7 +535,7 @@ def test_288_a_energy():
     # with bools the use of approx is okay (it can tell the
     # difference between 0 and 1, aka False and True).
     #
-    assert pha.mask == pytest.approx([True, False, True])
+    assert pha.mask == pytest.approx(np.asarray([True, False, True]))
 
 
 def test_288_b():
@@ -565,7 +575,7 @@ def test_288_b_energy():
     assert pha.mask is True
     pha.ignore(3.1, 4)
 
-    assert pha.mask == pytest.approx([True, False, True])
+    assert pha.mask == pytest.approx(np.asarray([True, False, True]))
 
 
 @requires_group
@@ -621,8 +631,8 @@ def test_416_a():
     #     grouped)
     #   - pha.get_mask() always returns the ungrouped mask
     #
-    mask_ungrouped = [False] * 3 + [True] * 3 + [False] * 4
-    mask_grouped = [False] * 3 + [True] * 2 + [False] * 4
+    mask_ungrouped = np.asarray([False] * 3 + [True] * 3 + [False] * 4)
+    mask_grouped = np.asarray([False] * 3 + [True] * 2 + [False] * 4)
 
     assert pha.mask == pytest.approx(mask_ungrouped)
     assert pha.get_mask() == pytest.approx(mask_ungrouped)
@@ -685,7 +695,7 @@ def test_416_c():
     pha.notice(4.5, 6.5)
 
     # this should be ~pha.mask
-    tabstops = [True] * 3 + [False] * 3 + [True] * 4
+    tabstops = np.asarray([True] * 3 + [False] * 3 + [True] * 4)
     assert ~pha.mask == pytest.approx(tabstops)
 
     assert pha.grouping is None
@@ -1277,63 +1287,6 @@ def test_img_file_get_world(coord, read_test_image):
     assert y[169 * 377 - 169] == pytest.approx(2.691668318963721)
 
 
-def test_img_get_axes_logical(make_test_image):
-    """Does get_axes work?"""
-    d = make_test_image
-    x, y = d.get_axes()
-
-    assert x == pytest.approx(np.arange(1, 31, 1))
-    assert y == pytest.approx(np.arange(1, 21, 1))
-
-
-@requires_fits
-@requires_data
-@pytest.mark.parametrize('coord', ['logical', 'image'])
-def test_img_file_get_axes_logical(coord, read_test_image):
-    """get_axes when coord is set: logical"""
-    d = read_test_image
-    d.set_coord(coord)
-    x, y = d.get_axes()
-
-    assert x == pytest.approx(np.arange(1, 170, 1))
-    assert y == pytest.approx(np.arange(1, 378, 1))
-
-
-@requires_fits
-@requires_data
-@requires_wcs
-@pytest.mark.parametrize('coord', ['physical'])
-def test_img_file_get_axes_physical(coord, read_test_image):
-    """get_axes when coord is set: physical"""
-    d = read_test_image
-    d.set_coord(coord)
-    x, y = d.get_axes()
-
-    assert x == pytest.approx(np.arange(3062.3100585938, 3231, 1))
-    assert y == pytest.approx(np.arange(4333.1298828125, 4710, 1))
-
-
-@requires_fits
-@requires_data
-@requires_wcs
-@pytest.mark.parametrize('coord', ['world', 'wcs'])
-def test_img_file_get_axes_world(coord, read_test_image):
-    """get_axes when coord is set: world"""
-    d = read_test_image
-    d.set_coord(coord)
-    x, y = d.get_axes()
-
-    assert x.size == 169
-    assert y.size == 377
-
-    # This is an interesting combination of the corners from
-    # test_img_file_get_world
-    assert x[0] == pytest.approx(150.02683651815326)
-    assert y[0] == pytest.approx(2.6402818651328728)
-    assert x[-1] == pytest.approx(150.00385224075313)
-    assert y[-1] == pytest.approx(2.691668318963721)
-
-
 @requires_fits
 @requires_data
 @requires_wcs
@@ -1688,10 +1641,13 @@ def test_pha_quality_all_bad_basic_checks():
 
     """
 
+    all4 = np.ones(4, dtype=bool)
+    none4 = np.zeros(4, dtype=bool)
+
     pha = DataPHA("q", [1, 2, 3, 4], [9, 0, 1, 64])
     fvals = [12, 2, 7, 8]
     assert pha.mask is True
-    assert pha.get_mask() == pytest.approx([True] * 4)
+    assert pha.get_mask() == pytest.approx(all4)
     assert pha.get_filter() == "1:4"
     assert pha.get_x() == pytest.approx([1, 2, 3, 4])
     assert pha.apply_filter(fvals) == pytest.approx(fvals)
@@ -1699,15 +1655,15 @@ def test_pha_quality_all_bad_basic_checks():
 
     pha.quality = [2, 2, 2, 5]
     assert pha.mask is True
-    assert pha.get_mask() == pytest.approx([True] * 4)
+    assert pha.get_mask() == pytest.approx(all4)
     assert pha.get_filter() == "1:4"
     assert pha.get_x() == pytest.approx([1, 2, 3, 4])
     assert pha.apply_filter(fvals) == pytest.approx(fvals)
     assert pha.apply_grouping(fvals) == pytest.approx(fvals)
 
     pha.ignore_bad()
-    assert pha.mask == pytest.approx([False] * 4)
-    assert pha.get_mask() == pytest.approx([False] * 4)
+    assert pha.mask == pytest.approx(none4)
+    assert pha.get_mask() == pytest.approx(none4)
     assert pha.get_filter() == ""
     assert pha.get_x() == pytest.approx([1, 2, 3, 4])
     assert pha.apply_filter(fvals) == pytest.approx([])
@@ -1742,7 +1698,7 @@ def test_pha_quality_change_mask(make_quality_pha):
     pha.ignore_bad()
     assert pha.mask is True
     pha.mask = [1, 1, 0]
-    assert pha.mask == pytest.approx([True, True, False])
+    assert pha.mask == pytest.approx(np.asarray([True, True, False]))
 
 
 def test_pha_quality_change_mask_ungrouped(make_quality_pha):
@@ -1753,7 +1709,8 @@ def test_pha_quality_change_mask_ungrouped(make_quality_pha):
     pha.ungroup()
     assert pha.mask is True
     pha.mask = [1, 1, 0, 1, 1, 0, 0, 1, 1]
-    assert pha.mask == pytest.approx([True, True, False, True, True, False, False, True, True])
+    mask = np.asarray([True, True, False, True, True, False, False, True, True])
+    assert pha.mask == pytest.approx(mask)
 
 
 def test_pha_quality_change_mask_fullsize(make_quality_pha):
@@ -1925,6 +1882,65 @@ def test_pha_get_specresp_no_response(make_test_pha):
     assert pha.get_specresp() is None
 
 
+@pytest.mark.parametrize("units", [pytest.param("channel", marks=pytest.mark.xfail), "energy", "wavelength"])
+def test_pha_get_specresp_analysis_no_filter(make_test_pha, units):
+    """Do we get sensible results with units setting, no filter?
+
+    There's nothing in get_specresp that suggests the values should
+    change when the analysis setting changes (and specresp is in cm^2
+    so is "independent" of the independent axis).
+
+    """
+
+    pha = make_test_pha
+
+    # Choose an energy range well away from the channel range of 1-4
+    # to make it more obvious if the channel values are used for
+    # interpolation.
+    #
+    ebins = np.asarray([20.1, 20.2, 20.35, 20.7, 20.75])
+    elo = ebins[:-1]
+    ehi = ebins[1:]
+    abins = np.asarray([12, 10, 14, 15])
+    rmf = create_delta_rmf(elo, ehi, e_min=elo, e_max=ehi)
+    arf = create_arf(elo, ehi, specresp=abins)
+
+    pha.set_rmf(rmf)
+    pha.set_arf(arf)
+    pha.units = units
+
+    ychan = pha.get_specresp()
+    assert ychan == pytest.approx(abins)
+
+
+@pytest.mark.parametrize("units", [pytest.param("channel", marks=pytest.mark.xfail), "energy", "wavelength"])
+def test_pha_get_specresp_analysis_with_filter(make_test_pha, units):
+    """Do we get sensible results with units setting and filter?
+
+    See test_pha_get_specresp_analysis_no_filter.
+
+    """
+
+    pha = make_test_pha
+
+    # use a channel filter to ignore channel 3
+    pha.ignore(lo=3, hi=3)
+
+    ebins = np.asarray([20.1, 20.2, 20.35, 20.7, 20.75])
+    elo = ebins[:-1]
+    ehi = ebins[1:]
+    abins = np.asarray([12, 10, 14, 15])
+    rmf = create_delta_rmf(elo, ehi, e_min=elo, e_max=ehi)
+    arf = create_arf(elo, ehi, specresp=abins)
+
+    pha.set_rmf(rmf)
+    pha.set_arf(arf)
+    pha.units = units
+
+    ychan = pha.get_specresp(filter=True)
+    assert ychan == pytest.approx(abins[[0, 1, 3]])
+
+
 def test_pha_ignore_bad_no_quality(make_test_pha):
     pha = make_test_pha
     assert pha.quality is None
@@ -1972,23 +1988,26 @@ def test_pha_quality_ignore_bad_clear_filter(make_quality_pha):
 
     pha = make_quality_pha
 
+    mask0 = np.ones(9, dtype=bool)
     assert pha.get_filter() == "1:9"
     assert pha.mask is True
-    assert pha.get_mask() == pytest.approx([True] * 9)
+    assert pha.get_mask() == pytest.approx(mask0)
     assert pha.quality_filter is None
 
     # channels 2,3 and 7-9 are "bad"
     pha.ignore(hi=3)
 
+    mask = np.asarray([False] + [True] * 3)
+    mask_full = np.asarray([False] * 4 + [True] * 5)
     assert pha.get_filter() == "5:9"
-    assert pha.mask == pytest.approx([False] + [True] * 3)
-    assert pha.get_mask() == pytest.approx([False] * 4 + [True] * 5)
+    assert pha.mask == pytest.approx(mask)
+    assert pha.get_mask() == pytest.approx(mask_full)
     assert pha.quality_filter is None
 
     # This resets the previous filters
     pha.ignore_bad()
 
-    qflags = [True] * 1 + [False] * 2 + [True] * 3 + [False] * 3
+    qflags = np.asarray([True] * 1 + [False] * 2 + [True] * 3 + [False] * 3)
     assert pha.get_filter() == "1:9"
     assert pha.mask is True
     assert pha.get_mask() == pytest.approx(qflags)
@@ -1996,16 +2015,19 @@ def test_pha_quality_ignore_bad_clear_filter(make_quality_pha):
 
     pha.ignore(hi=3)
 
+    mask2 = np.asarray([False] + [True] * 2)
+    mask2_full = np.asarray([False] * 2 + [True] * 2)
+
     assert pha.get_filter() == "5:6"
-    assert pha.mask == pytest.approx([False] + [True] * 2)
-    assert pha.get_mask() == pytest.approx([False] * 2 + [True] * 2)
+    assert pha.mask == pytest.approx(mask2)
+    assert pha.get_mask() == pytest.approx(mask2_full)
     assert pha.quality_filter == pytest.approx(qflags)
 
     pha.ignore(lo=2, hi=4)
 
     assert pha.get_filter() == "5:6"
-    assert pha.mask == pytest.approx([False] + [True] * 2)
-    assert pha.get_mask() == pytest.approx([False] * 2 + [True] * 2)
+    assert pha.mask == pytest.approx(mask2)
+    assert pha.get_mask() == pytest.approx(mask2_full)
     assert pha.quality_filter == pytest.approx(qflags)
 
     # This removes the quality filter!
@@ -2013,7 +2035,7 @@ def test_pha_quality_ignore_bad_clear_filter(make_quality_pha):
 
     assert pha.get_filter() == "1:9"
     assert pha.mask is True
-    assert pha.get_mask() == pytest.approx([True] * 9)
+    assert pha.get_mask() == pytest.approx(mask0)
     assert pha.quality_filter is None
 
 
@@ -2443,7 +2465,8 @@ def test_pha_change_quality_values(caplog):
     pha.ignore_bad()
     assert len(caplog.records) == 0
 
-    assert pha.quality_filter == pytest.approx([True] * 5 + [False] * 2)
+    qfilt = np.asarray([True] * 5 + [False] * 2)
+    assert pha.quality_filter == pytest.approx(qfilt)
     assert pha.get_dep(filter=True) == pytest.approx([6])
     assert pha.get_filter() == '1:7'
 
@@ -2456,11 +2479,12 @@ def test_pha_change_quality_values(caplog):
     assert pha.quality == pytest.approx([0, 0, 0, 2, 2, 0, 0])
 
     # Should quality filter be reset?
-    assert pha.quality_filter == pytest.approx([True] * 5 + [False] * 2)
+    assert pha.quality_filter == pytest.approx(qfilt)
     assert pha.get_dep(filter=True) == pytest.approx([4, 2])
     assert pha.get_filter() == '1:7'
 
 
+@requires_group
 def test_pha_group_adapt_check():
     """Regression test.
 
@@ -2499,14 +2523,14 @@ def test_pha_group_ignore_bad_then_filter(caplog):
     assert len(caplog.records) == 0
 
     assert pha.mask is True
-    assert pha.get_mask() == pytest.approx([True] * 7)
+    assert pha.get_mask() == pytest.approx(np.ones(7, dtype=bool))
     assert pha.get_filter() == '1:7'
     assert pha.quality_filter is None
 
     pha.ignore_bad()
     assert len(caplog.records) == 0
 
-    qual_mask = [True] * 2 + [False] + [True] * 3 + [False]
+    qual_mask = np.asarray([True] * 2 + [False] + [True] * 3 + [False])
     assert pha.mask is True
     assert pha.get_mask() == pytest.approx(qual_mask)
     assert pha.get_filter() == '1:7'
@@ -2518,8 +2542,10 @@ def test_pha_group_ignore_bad_then_filter(caplog):
     pha.ignore(4, 5)
     assert len(caplog.records) == 0
 
-    assert pha.mask == pytest.approx([True, False, True])
-    assert pha.get_mask() == pytest.approx([True] * 2 + [False] * 2 + [True])
+    mask = np.asarray([True, False, True])
+    mask_full = np.asarray([True] * 2 + [False] * 2 + [True])
+    assert pha.mask == pytest.approx(mask)
+    assert pha.get_mask() == pytest.approx(mask_full)
     assert pha.get_filter() == '1:2,6'
     assert pha.quality_filter == pytest.approx(qual_mask)
     assert pha.quality == pytest.approx([0, 0, 2, 0, 0, 0, 2])
@@ -2527,6 +2553,7 @@ def test_pha_group_ignore_bad_then_filter(caplog):
     assert pha.get_dep(filter=True) == pytest.approx([6, 6])
 
 
+@requires_group
 def test_pha_group_ignore_bad_then_group(caplog):
     """Regression test."""
 
@@ -2536,7 +2563,7 @@ def test_pha_group_ignore_bad_then_group(caplog):
     pha.ignore_bad()
     assert len(caplog.records) == 0
 
-    qual_mask = [True] * 2 + [False] + [True] * 3 + [False]
+    qual_mask = np.asarray([True] * 2 + [False] + [True] * 3 + [False])
     assert pha.mask is True
     assert pha.get_mask() == pytest.approx(qual_mask)
     assert pha.quality_filter == pytest.approx(qual_mask)
@@ -2562,7 +2589,7 @@ def test_pha_group_ignore_bad_then_group(caplog):
     pha.ignore_bad()
     assert len(caplog.records) == 0
 
-    qual_mask = [True] + [False] + [True] * 5
+    qual_mask = np.asarray([True] + [False] + [True] * 5)
     assert pha.mask is True
     assert pha.get_mask() == pytest.approx(qual_mask)
     assert pha.get_filter() == '1:7'
@@ -2572,6 +2599,7 @@ def test_pha_group_ignore_bad_then_group(caplog):
     assert pha.get_dep(filter=True) == pytest.approx([4, 3, 6, 6, 7])
 
 
+@requires_group
 def test_pha_filter_ignore_bad_filter(caplog):
     """A regression test.
 
@@ -2584,7 +2612,7 @@ def test_pha_filter_ignore_bad_filter(caplog):
     pha.ignore(lo=4, hi=4)
     assert len(caplog.records) == 0
 
-    data_mask = [True] * 3 + [False] + [True] * 3
+    data_mask = np.asarray([True] * 3 + [False] + [True] * 3)
     assert pha.mask == pytest.approx(data_mask)
     assert pha.get_mask() == pytest.approx(data_mask)
     assert pha.get_filter() == '1:3,5:7'
@@ -2596,7 +2624,8 @@ def test_pha_filter_ignore_bad_filter(caplog):
     pha.group_counts(5)
     assert len(caplog.records) == 0
 
-    assert pha.mask == pytest.approx([True] * 2 + [False] + [True] * 3)
+    data_mask2 = np.asarray([True] * 2 + [False] + [True] * 3)
+    assert pha.mask == pytest.approx(data_mask2)
     assert pha.get_mask() == pytest.approx(data_mask)
     assert pha.get_filter() == '1:3,5:7'
     assert pha.quality_filter is None
@@ -2612,7 +2641,7 @@ def test_pha_filter_ignore_bad_filter(caplog):
     assert r.levelname == "WARNING"
     assert r.getMessage() == "filtering grouped data with quality flags, previous filters deleted"
 
-    new_mask = [True] * 2 + [False] + [True] * 4
+    new_mask = np.asarray([True] * 2 + [False] + [True] * 4)
     assert pha.mask is True
     assert pha.get_mask() == pytest.approx(new_mask)
     assert pha.get_filter() == '1:7'
@@ -2624,8 +2653,10 @@ def test_pha_filter_ignore_bad_filter(caplog):
     pha.ignore(lo=2, hi=2)
     assert len(caplog.records) == 1
 
-    assert pha.mask == pytest.approx([False] + [True] * 4)
-    assert pha.get_mask() == pytest.approx([False] * 2 + [True] * 4)
+    mask3 = np.asarray([False] + [True] * 4)
+    mask3_full = np.asarray([False] * 2 + [True] * 4)
+    assert pha.mask == pytest.approx(mask3)
+    assert pha.get_mask() == pytest.approx(mask3_full)
     assert pha.get_filter() == '4:7'
     assert pha.quality_filter == pytest.approx(new_mask)
     assert pha.quality == pytest.approx([0, 0, 2, 0, 0, 0, 0])
@@ -2732,7 +2763,7 @@ def test_pha_ignore_bad_group_quality(caplog):
     assert pha.get_filter(format="%.1f") == "3.0:7.0"
     assert pha.get_noticed_channels() == pytest.approx(np.arange(3, 7))
 
-    omask = [False] * 2 + [True] * 4 + [False] * 4
+    omask = np.asarray([False] * 2 + [True] * 4 + [False] * 4)
     assert pha.mask == pytest.approx(omask)
     assert pha.get_mask() == pytest.approx(omask)
 
@@ -2749,7 +2780,8 @@ def test_pha_ignore_bad_group_quality(caplog):
     assert pha.get_dep(filter=False) == pytest.approx(y)
     assert pha.get_dep(filter=True) == pytest.approx([3, 1])
 
-    assert pha.mask == pytest.approx([False] * 2 + [True] * 2 + [False] * 4)
+    mask = np.asarray([False] * 2 + [True] * 2 + [False] * 4)
+    assert pha.mask == pytest.approx(mask)
     assert pha.get_mask() == pytest.approx(omask)
 
     grouping = [0, 0, 1, -1, -1,  1, 0, 0, 0, 0]
@@ -2788,7 +2820,7 @@ def test_pha_ignore_bad_group_quality(caplog):
     # However, get_mask reflects the quality filter, so is all True
     # except for the 6th element.
     #
-    single_bad = [True] * 5 + [False] + [True] * 4
+    single_bad = np.asarray([True] * 5 + [False] + [True] * 4)
     assert pha.get_mask() == pytest.approx(single_bad)
 
     # What about the quality fields?
@@ -2862,7 +2894,7 @@ def test_pha_ignore_bad_quality(groupit, caplog):
     assert pha.get_dep(filter=False) == pytest.approx(y)
     assert pha.get_dep(filter=True) == pytest.approx(y[2:6])
 
-    mask = [False] * 2 + [True] * 4 + [False] * 4
+    mask = np.asarray([False] * 2 + [True] * 4 + [False] * 4)
     assert pha.mask == pytest.approx(mask)
     assert pha.get_mask() == pytest.approx(mask)
 
@@ -2900,7 +2932,7 @@ def test_pha_ignore_bad_quality(groupit, caplog):
 
     # The mask changed (the channel=6 value is now filtered out).
     #
-    mask2 = [False] * 2 + [True] * 3 + [False] * 5
+    mask2 = np.asarray([False] * 2 + [True] * 3 + [False] * 5)
     assert pha.mask == pytest.approx(mask2)
     assert pha.get_mask() == pytest.approx(mask2)
 
@@ -2980,26 +3012,8 @@ def test_361():
     assert pha.get_noticed_channels() == pytest.approx([3, 4, 7, 8])
 
 
-def test_grouped_pha_get_dep(make_grouped_pha):
-    """Quality filtering and grouping is applied: get_dep
-
-    As noted in issue #1438 it's not obvious what get_y is meant to
-    return. It is not the same as get_dep as there's post-processing.
-    So just test the current behavior.
-
-    """
-    pha = make_grouped_pha
-
-    # grouped counts are [3, 3, 12]
-    # channel widths are [3, 1, 1]
-    # which gives [1, 3, 12]
-    # but the last group is marked bad by quality,
-    # so we expect [1, 3]
-    #
-    assert pha.get_dep() == pytest.approx([1, 3])
-
-
-def test_grouped_pha_get_y(make_grouped_pha):
+@pytest.mark.parametrize("filter", [False, True])
+def test_grouped_pha_get_y(filter, make_grouped_pha):
     """Quality filtering and grouping is applied: get_y
 
     As noted in issue #1438 it's not obvious what get_y is meant to
@@ -3015,7 +3029,7 @@ def test_grouped_pha_get_y(make_grouped_pha):
     # but the last group is marked bad by quality,
     # so we expect [1, 3]
     #
-    assert pha.get_y() == pytest.approx([1, 3])
+    assert pha.get_y(filter=filter) == pytest.approx([1, 3])
 
 
 def test_quality_pha_get_dep(make_quality_pha):
@@ -3098,7 +3112,7 @@ def test_grouped_pha_mask(make_grouped_pha):
 def test_grouped_pha_get_mask(make_grouped_pha):
     """What is the default get_mask value?"""
     pha = make_grouped_pha
-    assert pha.get_mask() == pytest.approx([True] * 4 + [False])
+    assert pha.get_mask() == pytest.approx(np.asarray([True] * 4 + [False]))
 
 
 def test_quality_pha_mask(make_quality_pha):
@@ -3115,11 +3129,13 @@ def test_quality_pha_mask(make_quality_pha):
 def test_quality_pha_get_mask(make_quality_pha):
     """What is the default get_mask value?"""
     pha = make_quality_pha
-    assert pha.get_mask() == pytest.approx([True] * 9)
+    m1 = np.ones(9, dtype=bool)
+    assert pha.get_mask() == pytest.approx(m1)
 
     pha.ignore_bad()
     # This is a regression test
-    assert pha.get_mask() == pytest.approx([True] + [False] * 2 + [True] * 3 + [False] * 3)
+    m2 = np.asarray([True] + [False] * 2 + [True] * 3 + [False] * 3)
+    assert pha.get_mask() == pytest.approx(m2)
 
 
 @pytest.mark.parametrize("field,expected",
@@ -3576,8 +3592,10 @@ def test_pha_quality_filtered_apply_filter_invalid_size(vals, make_grouped_pha):
     pha.ignore(hi=1)
 
     # safety check to make sure we've excluded points
-    assert pha.mask == pytest.approx([False, True])
-    assert pha.get_mask() == pytest.approx([False, False, False, True])
+    m1 = np.asarray([False, True])
+    m2 = np.asarray([False, False, False, True])
+    assert pha.mask == pytest.approx(m1)
+    assert pha.get_mask() == pytest.approx(m2)
 
     with pytest.raises(DataErr,
                        match="^size mismatch between filtered data and array: 1 vs [28]$"):
@@ -4193,7 +4211,7 @@ def test_rmf_simple_filter_check(startchan, na, nb, nc):
     assert rmf.apply_rmf(mvals) == pytest.approx(mvals)
 
     selected = rmf.notice([startchan, startchan + 1, startchan + 2])
-    expected = [False] * na + [True] * nb + [False] * nc
+    expected = np.asarray([False] * na + [True] * nb + [False] * nc)
     assert selected == pytest.approx(expected)
 
     # Drop everything but the selected values.
@@ -4295,7 +4313,7 @@ def test_rmf_offset_check_square(offset, caplog):
     nchans = [offset + 2]
 
     selected = rmf.notice(nchans)
-    assert selected == pytest.approx([False, True, True, True])
+    assert selected == pytest.approx(np.asarray([False, True, True, True]))
 
     expected2 = [0.0 * 0.2 + 0.6 * 0.4,
                  0.4 * 0.4 + 0.5 * 0.2,
@@ -4387,11 +4405,13 @@ def test_rmf_offset_check_rectangular(offset):
     # - drop the last channel
     nchans2 = offset + np.arange(0, 9)
 
+    mask = np.asarray([True] * 19 + [False])
+
     selected2 = rmf.notice(nchans2)
-    assert selected2 == pytest.approx([True] * 19 + [False])
+    assert selected2 == pytest.approx(mask)
 
     selected2 = rmf.notice(offset + np.arange(0, 9))
-    assert selected2 == pytest.approx([True] * 19 + [False])
+    assert selected2 == pytest.approx(mask)
 
     expected2 = mvals[selected2] @ full_matrix[selected2, :]
     got2 = rmf.apply_rmf(mvals[selected2])
@@ -4414,8 +4434,11 @@ def test_rmf_offset_check_rectangular(offset):
     #
     nchans3 = offset + np.asarray([4, 5, 6])
 
+    mask3 = np.asarray([True, False] * 2 + [True] * 10 +
+                       [False] * 4 + [True, False])
+
     selected3 = rmf.notice(nchans3)
-    assert selected3 == pytest.approx([True, False] * 2 + [True] * 10 + [False] * 4 + [True, False])
+    assert selected3 == pytest.approx(mask3)
 
     # It is not clear what the RMF application does here.
     #
@@ -4869,20 +4892,6 @@ def test_dataimgint_get_x1label(make_dataimgint):
 
 def test_dataimgint_get_ylabel(make_dataimgint):
     assert make_dataimgint.get_ylabel() == "y"
-
-
-def test_dataimgint_get_axes(make_dataimgint):
-    """This copies the Data2DInt case but is different"""
-    axes = make_dataimgint.get_axes()
-    assert len(axes) == 4
-
-    # What are these values? They are not the input values
-    # to DataIMGInt.
-    #
-    assert (axes[0] == [-0.5]).all()
-    assert (axes[1] == [-0.5, 0.5]).all()
-    assert (axes[2] == [0.5]).all()
-    assert (axes[3] == [0.5, 1.5]).all()
 
 
 @pytest.mark.xfail
@@ -5833,7 +5842,7 @@ def test_pha_delete_unknown_background(bkg_id):
     b2 = DataPHA("b2", [1, 2, 3], [1, 1, 1])
 
     pha.set_background(b1, id="up")
-    pha.set_background(b1, id="down")
+    pha.set_background(b2, id="down")
 
     # This is treated as a no-op
     pha.delete_background(bkg_id)
@@ -5970,7 +5979,7 @@ def test_group_xxx_tabtops_not_ndarray(asarray):
 
     assert pha.get_y() == pytest.approx([2, 3, 4.5, 6])
     assert pha.mask is True
-    assert pha.get_mask() == pytest.approx([True] * 5)
+    assert pha.get_mask() == pytest.approx(np.ones(5, dtype=bool))
 
 
 @requires_group
@@ -6002,7 +6011,8 @@ def test_group_xxx_tabstops_already_grouped():
     assert pha.get_y(filter=True) == pytest.approx([12, 5.5, 4])
 
     tstops = ~pha.mask
-    assert tstops == pytest.approx([False, True, False, False, True])
+    mask = np.asarray([False, True, False, False, True])
+    assert tstops == pytest.approx(mask)
 
     # Apply the mask as the tabStops (after inversion) where
     # len(tstops) < nchannel but does match the number of groups.
@@ -6127,3 +6137,410 @@ def test_rmf_get_dep_complex():
     #
     y = rmf.get_dep()
     assert y == pytest.approx([0, 0.4, 1.8, 2.8, 0])
+
+
+# Some problems are "ephemeral" as a tool that creates the file gets
+# updated. So it is hard to add problematic files to the sherpa test
+# data area. Instead we can create them on the fly, which is not ideal
+# (hard-code the FITS creation) but does at least mean we can test
+# specfic problems.
+#
+def add_spacer(fh, size: int, binary=True) -> None:
+    "Fill up the header with blank characters"
+
+    chunksize = 2880
+    rem = size % chunksize
+    if rem == 0:
+        return
+
+    spacer = chunksize - rem
+    if binary:
+        out = b"\x00" * spacer
+        fh.write(out)
+    else:
+        out = " " * spacer
+        fh.write(out.encode())
+
+
+def add_header(fh,
+               header: list[tuple[str, Any]]
+               ) -> None:
+    chars = 0
+    for key, val in header:
+        assert len(key) < 9
+        out = f"{key.upper():8s}= "
+        # This is incomplete (e.g. no time value encoding)
+        if isinstance(val, str):
+            out += f"'{val:8s}'"
+        elif isinstance(val, bool):
+            # check before integer
+            val = 'T' if val else 'F'
+            out += f"{val:>20s}"
+        elif isinstance(val, (int, np.integer)):
+            out += f"{val:20d}"
+        elif isinstance(val, (float, np.floating)):
+            out += f"{val:20.13E}"
+        else:
+            raise RuntimeError(f"missing support for {type(val)}")
+
+        # note: no support for CONTINUE lines
+        fh.write(f"{out:80s}".encode())
+        chars += 80
+
+    fh.write(f"{'END':80s}".encode())
+    chars += 80
+
+    add_spacer(fh, chars, binary=False)
+
+
+def make_problem_pha(filename: Path,
+                     minchan: int
+                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Create a basic PHA file with issues.
+
+    - issue #2185, TLMIN/MAX are strings
+    - QUALITY is a bool column (CIAO helpdesk)
+
+    Unfortunately the TLMIN check for DataPHA doesn't quite match the
+    RMF case that caused #2185, since the current code does not
+    actually do anything with the PHA TLMIN values.
+
+    """
+
+    primary = [("SIMPLE", True),
+               ("BITPIX", 16),
+               ("NAXIS", 0),
+               ("EXTEND", True),
+               ("HDUNAME", "PRIMARY")]
+
+    nrows = 5
+
+    chans = np.arange(nrows, dtype=np.int16) + minchan
+    counts = np.arange(nrows, dtype=np.int16)
+    quals = np.zeros(nrows, dtype=bool)
+    quals[-1] = True
+
+    # Use big-endian for data.
+    spectrum_fmt = ">ii?"
+    spectrum_size = struct.calcsize(spectrum_fmt)
+
+    spectrum = [("XTENSION", "BINTABLE"),
+                ("BITPIX", 8),
+                ("NAXIS", 2),
+                ("NAXIS1", spectrum_size),
+                ("NAXIS2", nrows),
+                ("PCOUNT", 0),
+                ("GCOUNT", 1),
+                ("TFIELDS", 3),
+                ("EXTNAME", "SPECTRUM"),
+                ("CONTENT", "PHA"),
+                ("HDUCLASS", "OGIP"),
+                ("HDUCLAS1", "SPECTRUM"),
+                ("HDUCLAS2", "TOTAL"),
+                ("HDUCLAS3", "TYPE:1"),
+                ("HDUCLAS4", "COUNT"),
+                ("CHANTYPE", "PI"),
+                ("DETCHANS", nrows),
+                ("MISSION", "MADEUP"),
+                ("TELESCOP", "NOTHING"),
+                ("INSTRUME", "SPECIAL"),
+                ("FILTER", "NONE"),
+                ("OBJECT", "Simulated data"),
+                ("EXPOSURE", 1000.0),
+                ("AREASCAL", 1.0),
+                ("CORRSCAL", 1.0),
+                ("BACKSCAL", 1.2e-5),
+                ("TOTCTS", counts.sum()),
+                ("POISSERR", True),
+                ("STAT_ERR", 0),
+                ("BACKFILE", "none"),
+                ("CORRFILE", "none"),
+                ("ANCRFILE", "none"),
+                ("RESPFILE", "none"),
+                ("TTYPE1", "CHANNEL"),
+                ("TFORM1", "1J"),
+                ("TLMIN1", str(minchan)),
+                ("TLMAX1", str(minchan + nrows - 1)),
+                ("TTYPE2", "COUNTS"),
+                ("TFORM2", "1J"),
+                ("TLMIN2", counts.min()),
+                ("TLMAX2", counts.max()),
+                ("TUNIT2", "count"),
+                ("TTYPE3", "QUALITY"),
+                ("TFORM3", "1B")
+                ]
+
+    with open(filename, mode="w+b") as fh:
+        add_header(fh, primary)
+        add_header(fh, spectrum)
+
+        size = 0
+        for chan, count, qual in zip(chans, counts, quals):
+            fh.write(struct.pack(spectrum_fmt, chan, count, qual))
+            size += spectrum_size
+
+        add_spacer(fh, size)
+
+    return chans, counts, quals
+
+
+def make_problem_rmf(filename: Path,
+                     minchan: int
+                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Create a basic RMF file with issues.
+
+    - issue #2185, TLMIN/MAX are strings
+      ideally with a VLF array since make_problem_pha tests
+      the case of a normal column
+
+    Using a VLF column (actually, three, since we need the TLMIN check
+    on F_CHAN but N_CHAN needs to match it and this means that the
+    MATRIX column is also a VLF) means understanding how the FITS heap
+    works (an area after the normal data that is referenced for each
+    VLF column to store the actual data).
+
+    """
+
+    primary = [("SIMPLE", True),
+               ("BITPIX", 16),
+               ("NAXIS", 0),
+               ("EXTEND", True)]
+
+    nrows = 4
+
+    chans = np.arange(nrows, dtype=np.int16) + minchan
+    energ = np.linspace(0.1, 1.5, nrows + 1)
+    energ_lo = energ[:-1]
+    energ_hi = energ[1:]
+
+    # What are the f_chan, n_chan, and matrix values?
+    #
+    # This is simplified by having N_CHAN=1 for each element, which
+    # means the MATRIX matches F_CHAN/N_CHAN.
+    #
+    f_chans = [ [chans[0]],
+                [chans[1], chans[1] + 2],
+                [chans[2]],
+                [chans[3]]
+              ]
+    n_chans = [ [1], [1, 1], [1], [1] ]
+    matrixs = [ [1], [0.7, 0.3], [1], [1] ]
+
+    n_grps = [ len(nc) for nc in n_chans ]
+
+    # Columns 4 to 6 are two int 32 elements each (pointers into the
+    # heap).
+    matrix_fmt = ">ffhiiiiii"
+    matrix_size = struct.calcsize(matrix_fmt)
+
+    # We have three rows the same and one row with double the amount
+    # of data.
+    #
+    matrix_heap_fmt1 = ">hhf"
+    matrix_heap_fmt2 = ">hhhhff"
+    matrix_heap_size1 = struct.calcsize(matrix_heap_fmt1)
+    matrix_heap_size2 = struct.calcsize(matrix_heap_fmt2)
+    matrix_heap_size = 3 * matrix_heap_size1 + matrix_heap_size2
+
+    matrix = [("XTENSION", "BINTABLE"),
+              ("BITPIX", 8),
+              ("NAXIS", 2),
+              ("NAXIS1", matrix_size),
+              ("NAXIS2", nrows),
+              ("PCOUNT", matrix_heap_size),
+              ("GCOUNT", 1),
+              ("TFIELDS", 6),
+              ("EXTNAME", "MATRIX"),
+              ("HDUNAME", "MATRIX"),
+              ("HDUCLASS", "OGIP"),
+              ("HDUCLAS1", "RESPONSE"),
+              ("HDUCLAS2", "RSP_MATRIX"),
+              ("HDUCLAS3", "REDIST"),
+              ("HDUVERS", "1.3.0"),
+              ("CHANTYPE", "PI"),
+              ("DETCHANS", nrows),
+              ("MISSION", "MADEUP"),
+              ("TELESCOP", "NOTHING"),
+              ("INSTRUME", "SPECIAL"),
+              ("FILTER", "NONE"),
+              ("TTYPE1", "ENERG_LO"),
+              ("TFORM1", "1E"),
+              ("TUNIT1", "keV"),
+              ("TTYPE2", "ENERG_HI"),
+              ("TFORM2", "1E"),
+              ("TUNIT2", "keV"),
+              ("TTYPE3", "N_GRP"),
+              ("TFORM3", "1I"),
+              ("TTYPE4", "F_CHAN"),
+              ("TFORM4", "1PI(2)"),  # important that it thinks there may be multiple
+              ("TLMIN4", str(minchan)),
+              ("TLMAX4", str(minchan + nrows - 1)),
+              ("TTYPE5", "N_CHAN"),
+              ("TFORM5", "1PI(2)"),  # match F_CHAN
+              ("TTYPE6", "MATRIX"),
+              ("TFORM6", "1PE(2)")
+              ]
+
+    ebounds_fmt = ">hff"
+    ebounds_size = struct.calcsize(ebounds_fmt)
+
+    ebounds = [("XTENSION", "BINTABLE"),
+               ("BITPIX", 8),
+               ("NAXIS", 2),
+               ("NAXIS1", ebounds_size),
+               ("NAXIS2", nrows),
+               ("PCOUNT", 0),
+               ("GCOUNT", 1),
+               ("TFIELDS", 3),
+               ("EXTNAME", "EBOUNDS"),
+               ("HDUNAME", "EBOUNDS"),
+               ("HDUCLASS", "OGIP"),
+               ("HDUCLAS1", "RESPONSE"),
+               ("HDUCLAS2", "EBOUNDS"),
+               ("HDUCLAS3", "REDIST"),
+               ("HDUVERS", "1.3.0"),
+               ("CHANTYPE", "PI"),
+               ("DETCHANS", nrows),
+               ("MISSION", "MADEUP"),
+               ("TELESCOP", "NOTHING"),
+               ("INSTRUME", "SPECIAL"),
+               ("FILTER", "NONE"),
+               ("TTYPE1", "CHANNEL"),
+               ("TUNIT1", "channel"),
+               ("TFORM1", "1I"),
+               ("TLMIN1", str(minchan)),
+               ("TLMAX1", str(minchan + nrows - 1)),
+               ("TTYPE2", "E_MIN"),
+               ("TFORM2", "1E"),
+               ("TUNIT2", "keV"),
+               ("TTYPE3", "E_MAX"),
+               ("TFORM3", "1E"),
+               ("TUNIT3", "keV"),
+              ]
+
+    with open(filename, mode="w+b") as fh:
+        add_header(fh, primary)
+        add_header(fh, matrix)
+
+        # The heap is organized as
+        # - f_chan[0], n_chan[0], matrix[0]
+        # - f_chan[1][0], f_chan[1][1], n_chan[1][0], n_chan[1][1],
+        #   matrix[1][0], matrix[1][1]
+        # - f_chan[2], n_chan[2], matrix[2]
+        # - f_chan[3], n_chan[3], matrix[3]
+        #
+        size = 0
+        heap_size = 0
+        heap_int = struct.calcsize(">h")
+        for elo, ehi, ngrp in zip(energ_lo, energ_hi, n_grps):
+            if ngrp == 1:
+                fh.write(struct.pack(matrix_fmt, elo, ehi, 1,
+                                     1, heap_size,
+                                     1, heap_size + heap_int,
+                                     1, heap_size + 2 * heap_int))
+                heap_size += matrix_heap_size1
+
+            elif ngrp == 2:
+                fh.write(struct.pack(matrix_fmt, elo, ehi, 2,
+                                     2, heap_size,
+                                     2, heap_size + 2 * heap_int,
+                                     2, heap_size + 4 * heap_int))
+                heap_size += matrix_heap_size2
+
+            else:
+                raise RuntimeError("internal error")
+
+            size += matrix_size
+
+        # Add in the heap.
+        #
+        for fc, nc, mz in zip(f_chans, n_chans, matrixs):
+            for v in fc:
+                fh.write(struct.pack(">h", v))
+            for v in nc:
+                fh.write(struct.pack(">h", v))
+            for v in mz:
+                fh.write(struct.pack(">f", v))
+
+        size += matrix_heap_size
+        add_spacer(fh, size)
+        add_header(fh, ebounds)
+
+        size = 0
+        for elo, ehi, chan in zip(energ_lo, energ_hi, chans):
+            fh.write(struct.pack(ebounds_fmt, chan, elo, ehi))
+            size += ebounds_size
+
+        add_spacer(fh, size)
+
+    return chans, energ_lo, energ_hi
+
+
+@requires_fits
+@pytest.mark.parametrize("offset", [0, 1, 5])
+def test_problem_pha(tmp_path, offset):
+    """Check we can read in the 'problem' FITS file"""
+
+    from sherpa.astro.io import read_pha
+
+    outpath = tmp_path / 'tmp.pha'
+    chans, counts, quals = make_problem_pha(outpath, offset)
+
+    pha = read_pha(str(outpath))
+    assert isinstance(pha, DataPHA)
+
+    assert pha.channel[0] == offset
+
+    assert pha.channel == pytest.approx(chans)
+    assert pha.counts == pytest.approx(counts)
+    # convert bools to integers to please pytest 8.3.4
+    assert pha.quality == pytest.approx(quals * 1)
+    assert pha.staterror is None
+    assert pha.syserror is None
+
+    # It is not entirely clear how the channel offset and DETCHANS
+    # values are meant to interact, so just use this as a test of the
+    # current behaviour.
+    #
+    assert pha.exposure == pytest.approx(1000.0)
+    assert pha.header["DETCHANS"] == 5
+
+
+@requires_fits
+# The test only passes with crates for offset=0 by "luck" (as the
+# string TLMIN value gets interpreted as 0 for whatever value is in
+# the string).  This really needs DM/Crates fixes and not something
+# that can be handled by Sherpa.
+@pytest.mark.parametrize("offset", [0,
+                                    pytest.param(1, marks=pytest.mark.xfail(is_crates_io, reason="test known to fail with crates")),
+                                    pytest.param(5, marks=pytest.mark.xfail(is_crates_io, reason="test known to fail with crates"))
+                                    ])
+def test_problem_rmf(tmp_path, offset):
+    """Check we can read in the 'problem' FITS file"""
+
+    from sherpa.astro.io import read_rmf
+
+    outpath = tmp_path / 'tmp.rmf'
+    chans, energ_lo, energ_hi = make_problem_rmf(outpath, offset)
+
+    rmf = read_rmf(str(outpath))
+    assert isinstance(rmf, DataRMF)
+
+    # Ensure that the data respects the offset.
+    assert rmf.offset == offset
+    assert rmf.f_chan[0] == offset
+
+    assert rmf.detchans == 4
+
+    assert rmf.energ_lo == pytest.approx(energ_lo)
+    assert rmf.energ_hi == pytest.approx(energ_hi)
+    assert rmf.e_min == pytest.approx(energ_lo)
+    assert rmf.e_max == pytest.approx(energ_hi)
+
+    assert rmf.n_grp == pytest.approx([1, 2, 1, 1])
+    assert rmf.f_chan == pytest.approx([chans[0],
+                                        chans[1], chans[1] + 2,
+                                        chans[2],
+                                        chans[3]])
+    assert rmf.n_chan == pytest.approx([1, 1, 1, 1, 1])
+    assert rmf.matrix == pytest.approx([1, 0.7, 0.3, 1, 1])

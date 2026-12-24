@@ -27,49 +27,52 @@ jobs:
         include:
           - name: Linux Minimum Setup
             os: ubuntu-latest
-            python-version: "3.10"
-            numpy-pkg: 'numpy>=1.24,<1.25'
+            python-version: "3.11"
+            numpy-pkg: 'numpy>=2'
             install-type: develop
             test-data: none
 
-          - name: Linux Build (w/o Xspec; Python 3.11)
-            os: ubuntu-latest
-            python-version: "3.11"
-            numpy-pkg: 'numpy'
-            install-type: install
-            test-data: package
-            fits-pkg: 'astropy'
-            matplotlib-pkg: 'matplotlib>=3,<4'
-            bokeh-pkg: 'bokeh>=3,<4'
-
-          - name: Linux Build (w/o Astropy or Xspec)
-            os: ubuntu-latest
-            python-version: "3.11"
-            numpy-pkg: 'numpy'
-            install-type: install
-            test-data: package
-            matplotlib-pkg: 'matplotlib>=3,<4'
-            bokeh-pkg: 'bokeh>=3,<4'
-
-          - name: Linux Build (w/o Matplotlib, Xspec, or test data)
-            os: ubuntu-latest
-            python-version: "3.10"
-            numpy-pkg: 'numpy'
-            install-type: develop
-            fits-pkg: 'astropy'
-            test-data: none
-
-          - name: Linux Build (submodule data w/o Matplotlib or Xspec)
+          - name: Linux Build (w/o Xspec; Python 3.12)
             os: ubuntu-latest
             python-version: "3.12"
             numpy-pkg: 'numpy'
+            install-type: install
+            test-data: package
+            fits-pkg: 'astropy'
+            matplotlib-pkg: 'matplotlib>=3,<4'
+            bokeh-pkg: 'bokeh>=3,<4'
+            ncores: 1
+
+          - name: Linux Build (w/o Matplotlib, Astropy or Xspec)
+            os: ubuntu-latest
+            python-version: "3.12"
+            numpy-pkg: 'numpy'
+            install-type: install
+            test-data: package
+            optimagic-pkg: 'optimagic'
+
+          - name: Linux Build (w/o Matplotlib, Xspec, or test data)
+            os: ubuntu-latest
+            python-version: "3.11"
+            numpy-pkg: 'numpy'
             install-type: develop
+            fits-pkg: 'astropy'
+            test-data: none
+
+          - name: Linux Build (submodule data without Xspec)
+            os: ubuntu-latest
+            python-version: "3.13"
+            numpy-pkg: 'numpy'
+            install-type: develop
+            matplotlib-pkg: 'matplotlib>=3,<4'
+            bokeh-pkg: 'bokeh>=3,<4'
+            arviz-pkg: 'arviz>=1.0.0'
             fits-pkg: 'astropy'
             test-data: submodule
 
     steps:
     - name: Checkout Code
-      uses: actions/checkout@v4.1.1
+      uses: actions/checkout@v6
       with:
         submodules: 'True'
 
@@ -84,12 +87,22 @@ jobs:
         FITSBUILD: ${{ matrix.fits-pkg }}
         MATPLOTLIBVER: ${{ matrix.matplotlib-pkg }}
         BOKEHVER: ${{ matrix.BOKEH-pkg }}
+        ARVIZVER: ${{ matrix.arviz-pkg }}
+        OPTIMAGICVER: ${{ matrix.optimagic-pkg }}
       run: |
+        # Install FFTW and ensure we have pkg-config set up.
+        #
+        sudo apt-get install -q -y libfftw3-double3 libfftw3-dev pkg-config
+        echo "** fftw3"
+        pkg-config fftw3 --cflags --libs
         # In case we forget to set matrix.numpy-pkg
         if [ ! -n "${NUMPYVER}" ] ; then
           NUMPYVER='numpy'
         fi
-        pip install ${NUMPYVER} ${FITSBUILD} ${MATPLOTLIBVER} ${BOKEHVER}
+        pip install ${NUMPYVER} ${FITSBUILD} ${MATPLOTLIBVER} ${BOKEHVER} ${ARVIZVER} ${OPTIMAGICVER}
+        # These packages are not always needed, but the install should
+        # be relatively quick.
+        pip install pytest-xvfb pytest-cov
 
     - name: Build Sherpa (install)
       if: matrix.install-type == 'install'
@@ -99,22 +112,46 @@ jobs:
     - name: Build Sherpa (develop)
       if: matrix.install-type == 'develop'
       run: |
-        pip install -e . --verbose
+        pip install numpy ninja meson meson-python
+        pip install -e . --verbose --no-build-isolation
 
-    - name: install pytest-xvfb
+    # This isn't always going to be used, but it is easiest to
+    # always create it.
+    #
+    - name: setup sherpa rc file
+      env:
+        NCORES: ${{ matrix.ncores }}
+      run: |
+        cd $HOME
+        orig=`python -c 'import sherpa; print(sherpa.get_config())'`
+        if [ "${NCORES}" == "1" ]; then
+          sed -e "s/numcores : None/numcores : 1/" $orig > sherpa.rc
+        else
+          cp $orig sherpa.rc
+        fi
+        echo "** check multiprocessing setting"
+        python -c 'from sherpa.utils import parallel; print(f"default={parallel.ncpus}");'
+        SHERPARC=sherpa.rc python -c 'from sherpa.utils import parallel; print(f"rcfile ={parallel.ncpus}");'
+        echo "** end check"
+
+    - name: Install the test data?
       if: matrix.test-data == 'package'
       run: |
-        pip install pytest-xvfb
+        pip install ./sherpa-test-data
+
+    - name: setup
+      if: matrix.test-data == 'package' || matrix.test-data == 'none'
+      run: |
+        # Remove the submodule.
+        git submodule deinit -f .
 
     - name: sherpa_test with test-data=${{ matrix.test-data }}
       if: matrix.test-data == 'package' || matrix.test-data == 'none'
       env:
         TEST: ${{ matrix.test-data }}
       run: |
-        git submodule deinit -f .
-        pip install pytest-cov
         cd $HOME
-        sherpa_test --cov=sherpa --cov-report=xml:${{ github.workspace }}/coverage.xml
+        SHERPARC=sherpa.rc sherpa_test --cov=sherpa --cov-report=xml:${{ github.workspace }}/coverage.xml
 
     - name: Submodule test with pytest
       if: matrix.test-data == 'submodule'
@@ -125,7 +162,7 @@ jobs:
         pytest --cov=sherpa --cov-report=xml:${{ github.workspace }}/coverage.xml
 
     - name: upload coverage
-      uses: codecov/codecov-action@v4
+      uses: codecov/codecov-action@v5
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         files: ${{ github.workspace }}/coverage.xml

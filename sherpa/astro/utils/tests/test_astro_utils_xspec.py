@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2021, 2023, 2024
+#  Copyright (C) 2021, 2023-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -227,7 +227,7 @@ Redshift " "    0.   -0.999  -0.999   10.       10.       -0.01
     assert model.funcname == 'apec'
     assert model.language == 'C++ style'
 
-    assert len(model.pars) == 4
+    assert len(model.pars) == 3
 
     for par in model.pars:
         assert par.paramtype == 'Basic'
@@ -258,15 +258,6 @@ Redshift " "    0.   -0.999  -0.999   10.       10.       -0.01
     assert model.pars[2].hardmin == pytest.approx(-0.999)
     assert model.pars[2].softmax == pytest.approx(10.0)
     assert model.pars[2].hardmax == pytest.approx(10.0)
-
-    assert model.pars[3].name == 'norm'
-    assert not model.pars[3].frozen
-    assert model.pars[3].units is None
-    assert model.pars[3].default == pytest.approx(1)
-    assert model.pars[3].softmin == pytest.approx(0)
-    assert model.pars[3].hardmin == pytest.approx(0)
-    assert model.pars[3].softmax == pytest.approx(1e24)
-    assert model.pars[3].hardmax == pytest.approx(1e24)
 
 
 def test_parse_multiplicative_model():
@@ -357,9 +348,11 @@ def check_compiled(got, suffix):
     #
     idx = got.find("\n#define XSPEC_")
     if idx == -1:
-        assert False, f"No #define XSPEC fragment found."
+        assert False, "No #define XSPEC fragment found."
 
     prefix = '''// Includes
+
+#include "sherpa/astro/xspec_extension.hh"
 
 #include <iostream>
 
@@ -395,12 +388,6 @@ def check_compiled(got, suffix):
     #
     assert tok == ""
 
-    tok = toks.pop(0)
-    assert tok == '#include "sherpa/astro/xspec_extension.hh"'
-
-    tok = toks.pop(0)
-    assert tok == ""
-
     # Reconstruct the text to make it easy to compare to the user input.
     #
     got = "\n".join(toks)
@@ -423,12 +410,13 @@ kT      keV     1.    0.008   0.008   64.0      64.0      .01
 class XSapec(XSAdditiveModel):
     """XSPEC AdditiveModel: apec
 
-    Parameters
+    Attributes
     ----------
     kT
     norm
 
     """
+
     _calc = _models.C_apec
 
     def __init__(self, name='apec'):
@@ -452,7 +440,7 @@ void cppModelWrapper(const double* energy, int nFlux, const double* params,
 extern "C" {
   XSCCall apec;
   void C_apec(const double* energy, int nFlux, const double* params, int spectrumNumber, double* flux, double* fluxError, const char* initStr) {
-    const size_t nPar = 2;
+    const size_t nPar = 1;
     cppModelWrapper(energy, nFlux, params, spectrumNumber, flux, fluxError, initStr, nPar, apec);
   }
 }
@@ -460,7 +448,92 @@ extern "C" {
 // Wrapper
 
 static PyMethodDef Wrappers[] = {
-  XSPECMODELFCT_C_NORM(C_apec, 2),
+  XSPECMODELFCT_C(C_apec, 1),
+  { NULL, NULL, 0, NULL }
+};
+
+// Module
+
+static struct PyModuleDef wrapper_module = {
+  PyModuleDef_HEAD_INIT,
+  "_models",
+  NULL,
+  -1,
+  Wrappers,
+};
+
+PyMODINIT_FUNC PyInit__models(void) {
+  import_array();
+  return PyModule_Create(&wrapper_module);
+}
+''')
+
+    assert len(caplog.records) == 0
+
+
+@requires_xspec
+def test_create_model_additive_xspec(caplog):
+    """Fake up an additive model for XSPEC"""
+
+    model = StringIO("""onlynorm           0  0.         1.e20           C_fred    add  0
+
+""")
+    parsed = xspec.parse_xspec_model_description(model)
+
+    converted = xspec.create_xspec_code(parsed, internal=(9, 2, 34))
+
+    expected = '''
+@version_at_least("9.2.34")
+class XSonlynorm(XSAdditiveModel):
+    """The XSPEC onlynorm model:  TBD
+
+    The model is described at [1]_.
+
+    .. versionadded:: ???
+       This model requires XSPEC 9.2.34 or later.
+
+    Attributes
+    ----------
+    norm
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelOnlynorm.html
+
+    """
+
+    __function__ = "C_fred"
+
+    def __init__(self, name='onlynorm'):
+
+        # norm parameter is automatically added by XSAdditiveModel
+        pars = ()
+        XSAdditiveModel.__init__(self, name, pars)
+
+'''
+    assert converted.python == expected
+
+    check_compiled(converted.compiled,
+                   '''// Defines
+
+void cppModelWrapper(const double* energy, int nFlux, const double* params,
+  int spectrumNumber, double* flux, double* fluxError, const char* initStr,
+  int nPar, void (*cppFunc)(const RealArray&, const RealArray&,
+  int, RealArray&, RealArray&, const string&));
+
+extern "C" {
+  XSCCall fred;
+  void C_fred(const double* energy, int nFlux, const double* params, int spectrumNumber, double* flux, double* fluxError, const char* initStr) {
+    const size_t nPar = 0;
+    cppModelWrapper(energy, nFlux, params, spectrumNumber, flux, fluxError, initStr, nPar, fred);
+  }
+}
+
+// Wrapper
+
+static PyMethodDef Wrappers[] = {
+  XSPECMODELFCT_C(C_fred, 0),
   { NULL, NULL, 0, NULL }
 };
 
@@ -485,7 +558,7 @@ PyMODINIT_FUNC PyInit__models(void) {
 
 @requires_xspec
 def test_create_model_multiplicative(caplog):
-    """Fake up a multplicative model"""
+    """Fake up a multiplicative  model"""
 
     model = StringIO("""abcd           1  0.         1.e20           foos    mul  0
 nH      cm^-3   1.0   1.e-6  1.e-5  1.e19  1.e20   -0.01
@@ -499,12 +572,90 @@ nH      cm^-3   1.0   1.e-6  1.e-5  1.e19  1.e20   -0.01
 class XSabcd(XSMultiplicativeModel):
     """XSPEC MultiplicativeModel: abcd
 
-    Parameters
+    Attributes
     ----------
     nH
 
     """
+
     _calc = _models.foos
+
+    def __init__(self, name='abcd'):
+        self.nH = XSParameter(name, 'nH', 1.0, min=1e-05, max=1e+19, hard_min=1e-06, hard_max=1e+20, frozen=True, units='cm^-3')
+
+        pars = (self.nH,)
+        XSMultiplicativeModel.__init__(self, name, pars)
+
+'''
+    assert converted.python == expected
+
+    check_compiled(converted.compiled,
+                   '''// Defines
+
+extern "C" {
+  xsf77Call foos_;
+}
+
+// Wrapper
+
+static PyMethodDef Wrappers[] = {
+  XSPECMODELFCT(foos, 1),
+  { NULL, NULL, 0, NULL }
+};
+
+// Module
+
+static struct PyModuleDef wrapper_module = {
+  PyModuleDef_HEAD_INIT,
+  "_models",
+  NULL,
+  -1,
+  Wrappers,
+};
+
+PyMODINIT_FUNC PyInit__models(void) {
+  import_array();
+  return PyModule_Create(&wrapper_module);
+}
+''')
+
+    assert len(caplog.records) == 0
+
+
+@requires_xspec
+def test_create_model_multiplicative_xspec(caplog):
+    """Fake up a multiplicative model for XSPEC"""
+
+    model = StringIO("""abcd           1  0.         1.e20           foos    mul  0
+nH      cm^-3   1.0   1.e-6  1.e-5  1.e19  1.e20   -0.01
+
+""")
+    parsed = xspec.parse_xspec_model_description(model)
+
+    converted = xspec.create_xspec_code(parsed, internal=(3, 4, 0))
+
+    expected = '''
+@version_at_least("3.4.0")
+class XSabcd(XSMultiplicativeModel):
+    """The XSPEC abcd model:  TBD
+
+    The model is described at [1]_.
+
+    .. versionadded:: ???
+       This model requires XSPEC 3.4.0 or later.
+
+    Attributes
+    ----------
+    nH
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelAbcd.html
+
+    """
+
+    __function__ = "foos"
 
     def __init__(self, name='abcd'):
         self.nH = XSParameter(name, 'nH', 1.0, min=1e-05, max=1e+19, hard_min=1e-06, hard_max=1e+20, frozen=True, units='cm^-3')
@@ -567,12 +718,93 @@ order    " "  -1.   -3.    -3.      -1.       -1.       -1
 class XSrgsxsrc(XSConvolutionKernel):
     """XSPEC ConvolutionKernel: rgsxsrc
 
-    Parameters
+    Attributes
     ----------
     order
 
     """
+
     _calc = _models.rgsxsrc
+
+    def __init__(self, name='rgsxsrc'):
+        self.order = XSParameter(name, 'order', -1.0, min=-3.0, max=-1.0, hard_min=-3.0, hard_max=-1.0, frozen=True)
+
+        pars = (self.order,)
+        XSConvolutionKernel.__init__(self, name, pars)
+
+'''
+    assert converted.python == expected
+
+    check_compiled(converted.compiled,
+                   '''// Defines
+
+extern "C" {
+  xsf77Call rgsxsrc_;
+}
+
+// Wrapper
+
+static PyMethodDef Wrappers[] = {
+  XSPECMODELFCT_CON_F77(rgsxsrc, 1),
+  { NULL, NULL, 0, NULL }
+};
+
+// Module
+
+static struct PyModuleDef wrapper_module = {
+  PyModuleDef_HEAD_INIT,
+  "_models",
+  NULL,
+  -1,
+  Wrappers,
+};
+
+PyMODINIT_FUNC PyInit__models(void) {
+  import_array();
+  return PyModule_Create(&wrapper_module);
+}
+''')
+
+    assert len(caplog.records) == 0
+
+
+@requires_xspec
+def test_create_model_convolution_xspec(caplog):
+    """Fake up a convolution model for XSPEC
+
+    Also checks case handling
+    """
+
+    model = StringIO("""rgsxsrc        1  0.         1.e20           rgsxSRC   con  0
+order    " "  -1.   -3.    -3.      -1.       -1.       -1
+
+""")
+    parsed = xspec.parse_xspec_model_description(model)
+
+    converted = xspec.create_xspec_code(parsed, internal=(11, 0, 4))
+
+    expected = '''
+@version_at_least("11.0.4")
+class XSrgsxsrc(XSConvolutionKernel):
+    """The XSPEC rgsxsrc convolution model:  TBD
+
+    The model is described at [1]_.
+
+    .. versionadded:: ???
+       This model requires XSPEC 11.0.4 or later.
+
+    Attributes
+    ----------
+    order
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelRgsxsrc.html
+
+    """
+
+    __function__ = "rgsxsrc"
 
     def __init__(self, name='rgsxsrc'):
         self.order = XSParameter(name, 'order', -1.0, min=-3.0, max=-1.0, hard_min=-3.0, hard_max=-1.0, frozen=True)
@@ -633,12 +865,13 @@ xs   ""    10    1 2  20 30  0.01
 class XSabcd(XSAdditiveModel):
     """XSPEC AdditiveModel: abcd
 
-    Parameters
+    Attributes
     ----------
     xs
     norm
 
     """
+
     _calc = _models.foos
 
     def __init__(self, name='abcd'):
@@ -647,7 +880,7 @@ class XSabcd(XSAdditiveModel):
         # norm parameter is automatically added by XSAdditiveModel
         pars = (self.xs,)
         XSAdditiveModel.__init__(self, name, pars)
-        self._use_caching = False
+        self.cache = 0
         warnings.warn('support for models like xsabcd (recalculated per spectrum) is untested.')
 
 '''
@@ -664,7 +897,7 @@ extern "C" {
 // Wrapper
 
 static PyMethodDef Wrappers[] = {
-  XSPECMODELFCT_C_NORM(foos, 2),
+  XSPECMODELFCT_C(foos, 1),
   { NULL, NULL, 0, NULL }
 };
 
@@ -707,12 +940,13 @@ xs   ""    10    1 2  20 30  0.01
 class XSabcd(XSAdditiveModel):
     """XSPEC AdditiveModel: abcd
 
-    Parameters
+    Attributes
     ----------
     xs
     norm
 
     """
+
     _calc = _models.C_foos
 
     def __init__(self, name='abcd'):
@@ -737,7 +971,7 @@ void cppModelWrapper(const double* energy, int nFlux, const double* params,
 extern "C" {
   XSCCall foos;
   void C_foos(const double* energy, int nFlux, const double* params, int spectrumNumber, double* flux, double* fluxError, const char* initStr) {
-    const size_t nPar = 2;
+    const size_t nPar = 1;
     cppModelWrapper(energy, nFlux, params, spectrumNumber, flux, fluxError, initStr, nPar, foos);
   }
 }
@@ -745,7 +979,7 @@ extern "C" {
 // Wrapper
 
 static PyMethodDef Wrappers[] = {
-  XSPECMODELFCT_C_NORM(C_foos, 2),
+  XSPECMODELFCT_C(C_foos, 1),
   { NULL, NULL, 0, NULL }
 };
 

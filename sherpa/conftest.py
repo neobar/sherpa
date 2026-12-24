@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2016 - 2024
+#  Copyright (C) 2016-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -18,9 +18,12 @@
 #  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 #
 
+from importlib.resources import files
 import os
 import re
 import logging
+from pathlib import Path
+import time
 
 import numpy as np
 try:
@@ -31,7 +34,6 @@ except ImportError:
 
 import pytest
 
-from sherpa.utils.err import RuntimeErr
 from sherpa.utils.testing import get_datadir, set_datadir
 
 try:
@@ -105,33 +107,47 @@ TEST_DATA_OPTION = "--test-data"
 # for adding a command-line option to let slow-running tests be run
 # (not by default), which combines with existing code and options.
 #
+
+# The elements are name, help string, text for marker
+#
+RUNOPTS = [("slow", "run slow tests",
+            "mark test as slow to run"),
+           ("zenodo", "run tests that query Zenodo (requires internet)",
+            "requires internet access to Zenodo"),
+           ("speed", "run tests check speed and caching choices (results can vary randomly)",
+            "check if model caching improves evaluation time"),
+           ("session", "run Session tests as well as AstroSession ones",
+            "test Session as well as AstroSession"),
+           ("cores", "run extra multi-core optimization tests",
+            "add more multi-core tests")
+           ]
+
+
 def pytest_addoption(parser):
     parser.addoption("-D", TEST_DATA_OPTION, action="store",
                      help="Alternative location of test data files")
 
-    parser.addoption("--runslow", action="store_true", default=False,
-                     help="run slow tests")
-
-    parser.addoption("--runzenodo", action="store_true", default=False,
-                     help="run tests that query Zenodo (requires internet)")
+    for name, msg, _ in RUNOPTS:
+        parser.addoption(f"--run{name}", action="store_true",
+                         default=False, help=msg)
 
 
 def pytest_collection_modifyitems(config, items):
 
     # Skip tests unless --runxxx given in cli
     #
-    for label in ["slow", "zenodo"]:
-        opt = "--run{}".format(label)
+    for name, _, _ in RUNOPTS:
+        opt = f"--run{name}"
         if config.getoption(opt):
             continue
 
-        skip = pytest.mark.skip(reason="need {} option to run".format(opt))
+        skip = pytest.mark.skip(reason=f"need {opt} option to run")
         for item in items:
-            if label in item.keywords:
+            if name in item.keywords:
                 item.add_marker(skip)
 
 
-# Whilelist of known warnings. One can associate different warning messages
+# Whitelist of known warnings. One can associate different warning messages
 # to the same warning class
 known_warnings = {
     DeprecationWarning:
@@ -139,6 +155,7 @@ known_warnings = {
             r"unorderable dtypes.*",
             r"Non-string object detected for the array ordering.*",
             r"Use load_xstable_model to load XSPEC table models",
+            r"TableModel is deprecated and will be removed in a future version. Use FixedTableModel \(if only setting y values\) or InterpolatedTableModel1D \(if setting both x and y values\).",
 
             # NumPy 1.25 warnings that are raised by (mid-2023) crates code.
             # Hopefully this can be removed by December 2023.
@@ -157,7 +174,8 @@ known_warnings = {
             #
             # For now we hide them.
             #
-            r".* is multi-threaded, use of fork\(\) may lead to deadlocks in the child\."
+            r".* is multi-threaded, use of fork\(\) may lead to deadlocks in the child\.",
+
 
         ],
     UserWarning:
@@ -317,7 +335,7 @@ def pytest_configure(config):
     This configuration hook overrides the default mechanism for test data self-discovery, if the --test-data command line
     option is provided
 
-    It also adds support for the "slow" and "zenodo" test markers.
+    It also adds support for the Sherpa-specific test markers.
 
     Parameters
     ----------
@@ -326,12 +344,12 @@ def pytest_configure(config):
     try:
         path = config.getoption(TEST_DATA_OPTION)
         if path:
-            set_datadir(path)
+            set_datadir(str(Path(path).resolve()))
     except ValueError:  # option not defined from command line, no-op
         pass
 
-    config.addinivalue_line("markers", "slow: mark test as slow to run")
-    config.addinivalue_line("markers", "zenodo: indicates requires internet access to Zenodo")
+    for name, _, msg in RUNOPTS:
+        config.addinivalue_line("markers", f"{name}: {msg}")
 
 
 @pytest.fixture(scope="session")
@@ -548,29 +566,6 @@ def hide_logging():
     logger.setLevel(olvl)
 
 
-@pytest.fixture
-def old_numpy_printing():
-    """Force NumPy to use old-style printing for the test.
-
-    This is only needed whilst we still support NumPy 1.13
-    (I think). Calling this fixture will ensure we have
-    consistent printing of NumPy arrays (to some degree
-    anyway).
-
-    The original printoptions is reset after the test is
-    run.
-    """
-
-    oldopts = np.get_printoptions()
-    if 'legacy' in oldopts:
-        np.set_printoptions(legacy='1.13')
-
-    yield
-
-    if 'legacy' in oldopts:
-        np.set_printoptions(legacy=oldopts['legacy'])
-
-
 @pytest.fixture(params=PLOT_BACKENDS.keys())
 def all_plot_backends(request):
     """Override the plot backend for this test
@@ -691,7 +686,7 @@ def add_sherpa_test_data_dir(doctest_namespace):
     in the future, but it seems more important that this keeps any
     extra markup out of those files and keep them clean.
     '''
-    doctest_namespace["data_3c273"] = 'sherpa/astro/datastack/tests/data/'
+    doctest_namespace["data_3c273"] = f"{files('sherpa.astro.datastack') / 'tests' / 'data'}/"
 
     # We could error out here, but we only want the tests that
     # use it to fail.
@@ -712,9 +707,9 @@ def add_sherpa_test_data_dir(doctest_namespace):
 #
 eterm = r"(?:e[+-]?\d+)"
 term = "|".join([fr"[+-]?\d+\.\d*{eterm}?",
-                 fr"[+-]?\.\d+{eterm}?"
+                 fr"[+-]?\.\d+{eterm}?",
                  fr"[+-]?\d+{eterm}"])
-PATTERN = re.compile(fr"(.*)(?<![\d+-])({term})")
+PATTERN = re.compile(fr"(.*)(?<![\d+-\.])({term})")
 
 
 class NumberChecker:
@@ -745,16 +740,16 @@ class NumberChecker:
             The string containing a single number.
         """
 
-        match = PATTERN.match(text)
-        if match is None:
+        matches = PATTERN.match(text)
+        if matches is None:
             # Make sure that we note a case where the regexp has
             # failed to find a number.
             #
             raise ValueError(f"Error in test - no number found in '{text}'")
 
-        lhs = match[1]
-        number = float(match[2])
-        rhs = text[match.end():]
+        lhs = matches[1]
+        number = float(matches[2])
+        rhs = text[matches.end():]
 
         return lhs, number, rhs
 
@@ -763,8 +758,15 @@ class NumberChecker:
         lhs, value, rhs = self.split(got)
         assert lhs == self.lhs
         assert rhs == self.rhs
+
+        # See https://github.com/mesonbuild/meson-python/issues/646
+        # as the --import-mode=importlib approach does not seem to
+        # work for Sherpa.
+        #
+        emsg = f"assert {value} == {self.number} += {self.rtol} / {self.atol}"
         assert value == pytest.approx(self.number,
-                                      rel=self.rtol, abs=self.atol)
+                                      rel=self.rtol, abs=self.atol), \
+                                      emsg
 
 
 def check_str_fixture(out, expecteds):
@@ -781,6 +783,9 @@ def check_str_fixture(out, expecteds):
         "# doctest: +FLOAT_CMP"
 
     to the end of each line that needs it.
+
+    Using "# doctest: +ELLIPSIS" will stop the comparison at the
+    ellipsis, which must exist in the line.
 
     Parameters
     ----------
@@ -799,6 +804,7 @@ def check_str_fixture(out, expecteds):
         # expected is one of:
         #  - a pattern
         #  - a string ending in #doctest: +FLOAT_CMP
+        #  - a string ending in #doctest: +ELLIPSIS
         #  - a normal string
         #
         try:
@@ -810,7 +816,19 @@ def check_str_fixture(out, expecteds):
                 pat.check(tok)
                 continue
 
-            assert tok == expected
+            # See https://github.com/mesonbuild/meson-python/issues/646
+            # for the need to add a second argument to assert
+            #
+            idx = expected.find("# doctest: +ELLIPSIS")
+            if idx > -1:
+                idx = expected.find("...")
+                # If there is no ellipsis then the test is in error
+                assert idx > -1, expected
+
+                assert tok[:idx] == expected[:idx], f"assert '{tok[:idx]}' == '{expected[:idx]}'"
+                continue
+
+            assert tok == expected, f"assert '{tok}' == '{expected}'"
 
     assert len(toks) == len(expecteds)
 
@@ -866,3 +884,48 @@ def requires_pylab():
         yield
 
     plt.close(fig="all")
+
+
+def get_runtime_with_cache(mdl, timing=False):
+    """Does the caching change the results? Does it take longer?
+
+    This function compares model evaluations with and without caching
+    by running them with their default values.
+
+    Parameters
+    ----------
+    mdl : model
+        The model to be tested.
+    timing : bool
+        If `True` the function will also compare the runtime fo the model
+        with an without cache and the test will fail if retrieving the
+        cached value is slower than evaluating the model.
+        This test is only done once, so there is some randomness depending
+        on the system load but cna be used to identify the "obvious" cases.
+        If can also help to run the test multiple times.
+    """
+    # run once in case there is a startup time for loading
+    x = np.arange(1, 100, 1000)
+    mdl.cache=5
+    evals = mdl(x)
+
+    start_time_decorated = time.perf_counter()
+    evals = mdl(x)
+    end_time_decorated = time.perf_counter()
+    assert mdl._cache_ctr['hits'] == 1
+    mdl.cache = 0
+
+    start_time_no_cache = time.perf_counter()
+    evals_no_cache = mdl(x)
+    end_time_no_cache = time.perf_counter()
+    assert mdl._cache_ctr['hits'] == 0
+    assert len(mdl._cache) == 0
+
+    assert evals == pytest.approx(evals_no_cache)
+
+    if timing:
+        run_time_decorated = end_time_decorated - start_time_decorated
+        run_time_no_cache = end_time_no_cache - start_time_no_cache
+        assert run_time_decorated < run_time_no_cache, (
+            f"Time with cache takes longer than without: {run_time_decorated} vs. {run_time_no_cache}"
+        )

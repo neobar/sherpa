@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2009, 2015, 2016, 2018 - 2024
+#  Copyright (C) 2009, 2015, 2016, 2018-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -67,13 +67,13 @@ and then ends the session.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from configparser import ConfigParser
 import contextlib
 import copy
 import logging
 import importlib
-from typing import Any, Literal, Optional, Sequence, Union, \
-    overload
+from typing import Any, Literal
 
 import numpy as np
 
@@ -85,11 +85,12 @@ from sherpa.optmethods import LevMar, NelderMead
 from sherpa.plot.backends import BaseBackend, BasicBackend, PLOT_BACKENDS
 from sherpa.stats import Stat, Likelihood, LeastSq, Chi2XspecVar
 from sherpa.utils import NoNewAttributesAfterInit, erf, \
-    bool_cast, parallel_map, dataspace1d, histogram1d, get_error_estimates, \
-    is_iterable_not_str
+    bool_cast, parallel_map, dataspace1d, histogram1d, \
+    get_error_estimates, display_fields
 from sherpa.utils.err import ArgumentTypeErr, ConfidenceErr, \
     IdentifierErr, PlotErr, StatErr
 from sherpa.utils.numeric_types import SherpaFloat
+from sherpa.utils.types import PrefsType
 
 # PLOT_BACKENDS only contains backends in modules that are imported successfully
 # but modules are not discovered by itself. Entrypoints would solve this problem
@@ -137,6 +138,10 @@ plot_opt_str = config.get('options', 'plot_pkg', fallback='BasicBackend')
 plot_opt = [o.strip() for o in plot_opt_str.split()]
 
 for plottry in plot_opt:
+    # For backwards compatibility we alias "dummy" to BasicBackend
+    if plottry == "dummy":
+        plottry = "BasicBackend"
+
     if plottry in PLOT_BACKENDS:
         backend = PLOT_BACKENDS[plottry]()
         break
@@ -182,7 +187,7 @@ _stats_noerr = ('cash', 'cstat', 'leastsq', 'wstat')
 """Statistics that do not make use of uncertainties."""
 
 
-def set_backend(new_backend: Union[str, BaseBackend, type[BaseBackend]]) -> None:
+def set_backend(new_backend: str | BaseBackend | type[BaseBackend]) -> None:
     '''Set the Sherpa plotting backend.
 
     Plotting backends are registered in Sherpa with a string name.
@@ -246,7 +251,6 @@ def set_backend(new_backend: Union[str, BaseBackend, type[BaseBackend]]) -> None
 class TemporaryPlottingBackend(contextlib.AbstractContextManager):
     '''Set the Sherpa plotting backend as a context, e.g. for a single plot
 
-    This changes the logging level globally for all modules in sherpa.
 
     Parameters
     ----------
@@ -291,7 +295,7 @@ class TemporaryPlottingBackend(contextlib.AbstractContextManager):
         return False
 
 
-def _make_title(title: str, name: Optional[str] = '') -> str:
+def _make_title(title: str, name: str | None = '') -> str:
     """Return the plot title to use.
 
     Parameters
@@ -337,7 +341,7 @@ def _errorbar_warning(stat: Stat) -> str:
 def calculate_errors(data: Data,
                      stat: Stat,
                      yerrorbars: bool = True
-                     ) -> Optional[np.ndarray]:
+                     ) -> np.ndarray | None:
     """Calculate errors from the statistics object."""
 
     if stat is None:
@@ -399,95 +403,10 @@ def calculate_errors(data: Data,
         return None
 
 
-@overload
-def arr2str(x: None) -> None:
-    ...
-
-@overload
-def arr2str(x: ArrayType) -> str:
-    ...
-
-def arr2str(x):
-    """Convert an array to a string for __str__ calls
-
-    Parameters
-    ----------
-    x : sequence or None
-
-    Returns
-    -------
-    arrstr : str
-
-    """
-
-    if x is None:
-        return x
-
-    return np.array2string(np.asarray(x), separator=',',
-                           precision=4, suppress_small=False)
-
-
-# This is used in a similar manner to the way that sherpa.data._fields
-# is used to control the string output of the Data objects. We extend
-# that version to allow a decision of whether to display as an array -
-# via arr2str - or as is. Given how our classes are arranged it is not
-# worth trying to share infrastructure between the plot classes and
-# the data classes to handle the similar __str__ handling.
-#
-def display_fields(obj,  # hard to provide an accurate type
-                   fields: Sequence[str]) -> str:
-    """Create the __str__ output for the object.
-
-    Parameters
-    ----------
-    obj
-       The object to convert to a string. It is expected to be
-       derived from one of the plot classes.
-    fields
-       The fields to diplay. A field name ending in ! means display
-       directly, otherwise the value is passed through arr2str.
-
-    Returns
-    -------
-    strval
-       The string representation (one field per line)
-
-    Notes
-    -----
-
-    The default length for the labels is 6 but we check the labels so
-    that a larger value is used if need be (except for any xxx_prefs
-    label, just to better match the original output). This is wasted
-    logic, in that it could be calculated at object creation, but it
-    is not that much work to do here.
-
-    """
-
-    out = []
-    size = 6
-    for lbl in fields:
-        if lbl.endswith('!'):
-            lbl = lbl[:-1]
-            scalar = True
-        else:
-            scalar = False
-
-        val = getattr(obj, lbl)
-        if not scalar:
-            val = arr2str(val)
-
-        out.append((lbl, val))
-        if not lbl.endswith("_prefs"):
-            size = max(size, len(lbl))
-
-    fmt = f"{{:{size}s}} = {{}}"
-    return "\n".join(fmt.format(*vals) for vals in out)
-
-
 class Plot(NoNewAttributesAfterInit):
     "Base class for line plots"
 
-    plot_prefs = basicbackend.get_plot_defaults()
+    plot_prefs: PrefsType = basicbackend.get_plot_defaults()
     "The preferences for the plot."
 
     def __init__(self):
@@ -582,7 +501,7 @@ class Plot(NoNewAttributesAfterInit):
 class Contour(NoNewAttributesAfterInit):
     "Base class for contour plots"
 
-    contour_prefs = basicbackend.get_contour_defaults()
+    contour_prefs: PrefsType = basicbackend.get_contour_defaults()
     "The preferences for the plot."
 
     def __init__(self):
@@ -619,7 +538,7 @@ class Contour(NoNewAttributesAfterInit):
 class Point(NoNewAttributesAfterInit):
     "Base class for point plots"
 
-    point_prefs = basicbackend.get_point_defaults()
+    point_prefs: PrefsType = basicbackend.get_point_defaults()
     "The preferences for the plot."
 
     def __init__(self):
@@ -672,7 +591,7 @@ class Image(NoNewAttributesAfterInit):
         Currently, is is only used within _repr_html_ methods.
     """
 
-    image_prefs = basicbackend.get_image_defaults()
+    image_prefs: PrefsType = basicbackend.get_image_defaults()
     "The preferences for the plot."
 
     def __init__(self):
@@ -719,7 +638,7 @@ class Image(NoNewAttributesAfterInit):
 class Histogram(NoNewAttributesAfterInit):
     "Base class for histogram plots"
 
-    histo_prefs = basicbackend.get_histo_defaults()
+    histo_prefs: PrefsType = basicbackend.get_histo_defaults()
     "The preferences for the plot."
 
     def __init__(self):
@@ -877,7 +796,7 @@ class HistogramPlot(Histogram):
 # I think we want slightly different histogram preferences
 # than most (mark by point rather than line).
 #
-def get_data_hist_prefs():
+def get_data_hist_prefs() -> PrefsType:
     """Copy the data preferences to the histogram class"""
 
     hprefs = basicbackend.get_model_histo_defaults()
@@ -1004,7 +923,7 @@ class ModelHistogramPlot(HistogramPlot):
     def prepare(self,
                 data: Data1DInt,
                 model: Model,
-                stat: Optional[Stat] = None) -> None:
+                stat: Stat | None = None) -> None:
         """Create the plot.
 
         The stat parameter is ignored.
@@ -1417,15 +1336,25 @@ class SplitPlot(Plot, Contour):
 # TODO: move logic from sherpa.ui.utils.Session._plot_jointplot
 #       regarding the X axis here
 #
+#       Does this need to derive from SplitPlot?
+#
 class JointPlot(SplitPlot):
     """Multiple plots that share a common axis
 
-    This supports two plots, where the top plot is twice as
-    tall as the bottom plot.
+    This supports two plots, where the top plot is twice as tall as
+    the bottom plot, the top plot is a FitPlot class, and the bottom
+    plot a "residual" plot class.
+
     """
 
+    # At the moment the plot argument for both plottop and plotbot can
+    # be either FitPlot/residual-class plots or MultiPlot objects. It
+    # is likely that the former classes are only being used in tests,
+    # so this support could be removed, but leave for now.
+    #
     def plottop(self, plot, *args, overplot=False, clearwindow=True,
                 **kwargs):
+        """Display the top (fit-style) plot"""
 
         create = clearwindow and not overplot
         if create:
@@ -1434,30 +1363,47 @@ class JointPlot(SplitPlot):
         backend.set_jointplot(0, 0, self.rows, self.cols,
                               create=create)
 
-        # The code used to check if the plot was an instance of
-        # FitPlot, which has been updated to check for the presence
-        # of attributes instead.
-        #
-        if hasattr(plot, 'xlabel'):
-            plot.xlabel = ''
-        elif hasattr(plot, 'dataplot') and hasattr(plot, 'modelplot'):
-            dplot = plot.dataplot
-            mplot = plot.modelplot
-            if hasattr(dplot, 'xlabel'):
-                dplot.xlabel = ''
-            if hasattr(mplot, 'xlabel'):
-                mplot.xlabel = ''
+        if hasattr(plot, 'plots'):
+            # Assume this is a MultiPlot that contains at least one
+            # plot.
+            #
+            fplot = plot.plots[0]
+            if hasattr(fplot, 'xlabel'):
+                fplot.xlabel = ''
+            elif hasattr(fplot, 'dataplot') and hasattr(fplot, 'modelplot'):
+                dplot = fplot.dataplot
+                mplot = fplot.modelplot
+                if hasattr(dplot, 'xlabel'):
+                    dplot.xlabel = ''
+                if hasattr(mplot, 'xlabel'):
+                    mplot.xlabel = ''
+
+        else:
+            if hasattr(plot, 'xlabel'):
+                plot.xlabel = ''
+            elif hasattr(plot, 'dataplot') and hasattr(plot, 'modelplot'):
+                dplot = plot.dataplot
+                mplot = plot.modelplot
+                if hasattr(dplot, 'xlabel'):
+                    dplot.xlabel = ''
+                if hasattr(mplot, 'xlabel'):
+                    mplot.xlabel = ''
 
         kwargs['clearwindow'] = False
         plot.plot(*args, overplot=overplot, **kwargs)
 
     def plotbot(self, plot, *args, overplot=False, **kwargs):
+        """Display the bottom (residual-style) plot"""
 
         backend.set_jointplot(1, 0, self.rows, self.cols,
                               create=False)
 
         # FIXME: terrible hack to remove title from bottom
-        plot.title = ''
+        if hasattr(plot, "plots"):
+            plot.plots[0].title = ''
+        else:
+            plot.title = ''
+
         kwargs['clearwindow'] = False
         plot.plot(*args, overplot=overplot, **kwargs)
 
@@ -1812,7 +1758,7 @@ class ModelPlot(Plot):
     def prepare(self,
                 data: Data1D,
                 model: Model,
-                stat: Optional[Stat] = None) -> None:
+                stat: Stat | None = None) -> None:
         """Create the data to plot
 
         Parameters
@@ -2275,7 +2221,7 @@ class BaseResidualPlot(ModelPlot):
                 data: Data1D,
                 stat: Stat,
                 ylist: tuple[np.ndarray, np.ndarray],
-                staterr: Optional[np.ndarray]) -> None:
+                staterr: np.ndarray | None) -> None:
         """Define the self.y and self.yerr fields"""
         raise NotImplementedError()
 
@@ -2352,7 +2298,7 @@ class BaseResidualHistogramPlot(ModelHistogramPlot):
     """The line width of the residual line."""
 
     def __init__(self) -> None:
-        self.yerr: Optional[np.ndarray]
+        self.yerr: np.ndarray | None
         self.yerr = None
         super().__init__()
 
@@ -2368,7 +2314,7 @@ class BaseResidualHistogramPlot(ModelHistogramPlot):
                 data: Data1DInt,
                 stat: Stat,
                 ylist: tuple[np.ndarray, np.ndarray],
-                staterr: Optional[np.ndarray]) -> None:
+                staterr: np.ndarray | None) -> None:
         """Define the self.y and self.yerr fields"""
         raise NotImplementedError()
 
@@ -2483,7 +2429,7 @@ class DelchiPlot(BaseResidualPlot):
                 data: Data1D,
                 stat: Stat,
                 ylist: tuple[np.ndarray, np.ndarray],
-                staterr: Optional[np.ndarray]) -> None:
+                staterr: np.ndarray | None) -> None:
         """Define the self.y and self.yerr fields"""
 
         if staterr is None:
@@ -2511,7 +2457,7 @@ class DelchiHistogramPlot(BaseResidualHistogramPlot):
                 data: Data1DInt,
                 stat: Stat,
                 ylist: tuple[np.ndarray, np.ndarray],
-                staterr: Optional[np.ndarray]) -> None:
+                staterr: np.ndarray | None) -> None:
 
         if staterr is None:
             if stat.name in _stats_noerr:
@@ -2645,7 +2591,7 @@ class ResidPlot(BaseResidualPlot):
                 data: Data1D,
                 stat: Stat,
                 ylist: tuple[np.ndarray, np.ndarray],
-                staterr: Optional[np.ndarray]) -> None:
+                staterr: np.ndarray | None) -> None:
         """Define the self.y and self.yerr fields"""
 
         self.y = ylist[0] - ylist[1]
@@ -2676,7 +2622,7 @@ class ResidHistogramPlot(BaseResidualHistogramPlot):
                 data: Data1DInt,
                 stat: Stat,
                 ylist: tuple[np.ndarray, np.ndarray],
-                staterr: Optional[np.ndarray]) -> None:
+                staterr: np.ndarray | None) -> None:
 
         self.y = ylist[0] - ylist[1]
 
@@ -2751,7 +2697,7 @@ class RatioPlot(BaseResidualPlot):
                 data: Data1D,
                 stat: Stat,
                 ylist: tuple[np.ndarray, np.ndarray],
-                staterr: Optional[np.ndarray]) -> None:
+                staterr: np.ndarray | None) -> None:
         """Define the self.y and self.yerr fields"""
 
         dvals = np.array(ylist[0])
@@ -2792,7 +2738,7 @@ class RatioHistogramPlot(BaseResidualHistogramPlot):
                 data: Data1DInt,
                 stat: Stat,
                 ylist: tuple[np.ndarray, np.ndarray],
-                staterr: Optional[np.ndarray]) -> None:
+                staterr: np.ndarray | None) -> None:
 
         # should not need np.asarray here but leave in for safety
         dvals = np.asarray(ylist[0])
@@ -2847,8 +2793,8 @@ class RatioContour(BaseResidualContour):
 def calc_par_range(minval: float,
                    maxval: float,
                    nloop: int,
-                   delv: Optional[float] = None,
-                   log: Optional[bool] = False) -> np.ndarray:
+                   delv: float | None = None,
+                   log: bool | None = False) -> np.ndarray:
     """Calculate the parameter range to use.
 
     This assumes that the arguments have already been checked for
@@ -3925,7 +3871,7 @@ def get_per_plot_kwargs(nplots: int,
     ## kwstore: list[dict[str, Any]]
     kwstore = [{} for _ in range(nplots)]
     for key, val in kwargs.items():
-        if is_iterable_not_str(val):
+        if not isinstance(val, str) and isinstance(val, Iterable):
             nval = len(val)
             if nval != nplots:
                 raise ValueError(f"keyword '{key}': expected "
@@ -3949,27 +3895,59 @@ class MultiPlot:
     that use the `plot` method to display - to be drawn in
     the same area. Each plot is added with the add method.
 
+    .. versionchanged:: 4.18.0
+       A number of attributes are now taken from the first plot,
+       once it has been added.
+
     .. versionadded:: 4.16.1
 
     """
 
-    __slots__ = ("plots", "title")
+    __slots__ = ("plots", "_title")
 
     def __init__(self) -> None:
-        self.plots: list[Union[Plot, HistogramPlot]] = []
+        self.plots: list[Plot | HistogramPlot] = []
         self.title = ""
+
+    # Take the labels and preferences from the first element of plots
+    # (assuming it is set). For now hard-code the supported
+    # attributes. The title attribute is special-cased, since
+    # it can be set for this object - in which case we want to
+    # use this value - otherwise it is taken from self.plots[0].
+    #
+    @property
+    def title(self):
+        if self._title != "" or len(self.plots) == 0:
+            return self._title
+
+        return self.plots[0].title
+
+    @title.setter
+    def title(self, value):
+        self._title = value
+
+    def __getattr__(self, attr):
+        if attr not in ["title", "xlabel", "ylabel", "plot_prefs",
+                        "histo_prefs"]:
+            raise AttributeError(f"'{self.__class__.__name__}' "
+                                 f"object has no attribute '{attr}'")
+
+        if len(self.plots) == 0:
+            raise AttributeError("Need a plot to define the "
+                                 f"'{attr}' attribute")
+
+        return getattr(self.plots[0], attr)
 
     # The typing here says Plot but we actually want the sub-classes
     # like DataPlot (i.e.  those that use the prepare method to set up
     # the data to plot so that the plot method requires no data
     # arguments) rather than the actual Plot class.
     #
-    def add(self, plot: Union[Plot, HistogramPlot]) -> None:
+    def add(self, plot: Plot | HistogramPlot) -> None:
         """Add the plot to the list of data to plot.
 
-        A copy of the plot object is stored, rather than the
-        input argument. The `title` attribute can be set or
-        changed.
+        The plot object is stored, so it is up to the user to
+        decide whether it should be copied or not.
 
         Parameters
         ----------
@@ -3979,12 +3957,7 @@ class MultiPlot:
 
         """
 
-        # A copy is stored since often the same underlying object is
-        # returned by the UI routines. It also allows the code to
-        # change the self.plots array and not worry about changing the
-        # calling code.
-        #
-        self.plots.append(copy.deepcopy(plot))
+        self.plots.append(plot)
 
     def plot(self,
              overplot: bool = False,
@@ -4016,6 +3989,7 @@ class MultiPlot:
 
         kwstore = get_per_plot_kwargs(len(self.plots),
                                       kwargs)
+
         for plot, store in zip(self.plots, kwstore):
             plot.plot(overplot=overplot, clearwindow=clearwindow,
                       **store)
@@ -4027,7 +4001,12 @@ class MultiPlot:
             # whether to add in the title or not.
             #
             if not overplot:
-                backend.set_title(self.title)
+                try:
+                    backend.set_title(self.title)
+                except AttributeError:
+                    # The first plot may not have a title attribute
+                    # (e.g. FitPlot).
+                    pass
 
             overplot = True
             clearwindow = False

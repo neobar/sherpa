@@ -14,7 +14,7 @@ problems or feature requests on github
 At present we do not have any explicit documentation on how
 to contribute to Sherpa, but it is similar to other open-source
 packages such as
-`AstroPy <https://docs.astropy.org/en/stable/index.html#contributing>`_.
+`AstroPy <https://docs.astropy.org/en/stable/index_dev.html>`_.
 
 The developer documentation is also currently lacking.
 
@@ -49,13 +49,17 @@ Before you issue a pull request, we ask to run the test suite locally.
 Assuming everything is set up to install Sherpa from source, it can be
 installed in development mode with ``pip``::
 
-  pip install -e .[test]
+  pip install numpy ninja meson-python
+  pip install -e .[test] --no-build-isolation
 
-"Development mode" means that the tests will pick up changes in the
-Python source files without running ``pip`` again (which can take some
-time). Only if you change the C++ code, you will have to explicitly run
-the installation again to see the changes in the tests. After the installation,
-``pytest`` can run all the tests. In the sherpa root directory call::
+With the ``meson-python`` backend, importing a module containing a
+compiled extension will cause the extension to automatically be
+rebuilt if the source code has been changed. If there is a compiler
+error then the error message is likely to hide any information and
+in this case the suggestion is to re-run the ``pip install`` line.
+
+After the installation ``pytest`` can run all the tests. In the sherpa
+root directory call::
 
   pytest
 
@@ -82,7 +86,7 @@ the `pytest-xdist <https://pypi.org/project/pytest-xdist>`_ module
 will autoselect the number of cores, an explicit number can also be given
 (``pytest -n 4``). Note that if you have :term:`DS9` and :term:`XPA`
 installed then it is possible that the DS9 tests may fail when running
-tests in parallel (since multiple tests can end up over-writing the
+tests in parallel (since multiple tests can end up overwriting the
 DS9 data before it can be checked).
 
 Test coverage can be included as part of the tests by installing the
@@ -101,16 +105,6 @@ files and shows exactly which lines were executed while running the tests.
 Run doctests locally
 --------------------
 
-.. note::
-   The documentation tests are known to fail if NumPy 2.0 is installed
-   because the representation of NumPy types such as ``np.float64``
-   have changed, leading to errors like::
-
-       Expected:
-           2.5264364698914e-06
-       Got:
-           np.float64(2.5264364698914e-06)
-
 If `doctestplus <https://pypi.org/project/pytest-doctestplus/>` is installed
 (and it probably is because it's part of
 `sphinx-astropy <https://pypi.org/project/sphinx-astropy/>`,
@@ -118,7 +112,7 @@ which is required to build the documentation locally),
 examples in the documentation are run automatically.
 This serves two purposes:
 
-  - it ensure that the examples we give are actually correct and match the code,
+  - it ensures that the examples we give are actually correct and match the code,
   - and it acts as additional tests of the Sherpa code base.
 
 The `doctest_norecursedirs` setting in the `pytests.ini` file is used to exclude files which can not be
@@ -148,6 +142,16 @@ That way, we do not need to clutter the example with long directory names, but t
 `sherpa-test-data` directory has to be present as a submodule to successfully pass all
 doctests.
 
+Re-build extension models during development
+--------------------------------------------
+
+When using editable builds the extension models will automatically be
+re-built when installed - e.g. when running the tests or importing the
+module from within a python session - but if there is an error then
+the screen output may lack information. In this case the code can be
+rebuilt directly with the command::
+
+  ninja -C build/cp<version>/
 
 How do I ...
 ============
@@ -162,12 +166,13 @@ Conda can be used to install all the dependencies for Sherpa, including
 
 ::
 
-    conda create -n sherpaciao -c https://cxc.cfa.harvard.edu/conda/ciao -c conda-forge ds9 astropy ciao
-    conda install -n sherpaciao --only-deps -c https://cxc.cfa.harvard.edu/conda/ciao -c conda-forge sherpa
+    conda create -n sherpaciao -c https://cxc.cfa.harvard.edu/conda/ciao -c conda-forge ds9 ciao
+    conda install -n sherpaciao --only-deps -c https://cxc.cfa.harvard.edu/conda/ciao -c conda-forge sherpa meson-python
     conda activate sherpaciao
+    pip install astropy
 
 The first line installs the full `CIAO release
-<https://cxc.harvard.edu/ciao/>`_ and astropy, required for building
+<https://cxc.harvard.edu/ciao/>`_, required for building
 and running tests locally.
 
 If you want to also build the documentation then add (after you have
@@ -194,75 +199,46 @@ activated the environment)::
    does not need to be installed (although it would be needed to build
    the documentation).
 
-As described in :ref:`build-from-source`, the file ``setup.cfg`` in
-the root directory of the sherpa source needs to be modified to
-configure the build. This is particularly easy in this setup, where
-all external dependencies are installed in conda and the environment
-variable ``ASCDS_INSTALL`` (or ``CONDA_PREFIX``, which has the same
-value) can be used. For most cases, the ``scripts/use_ciao_config``
-script can be used::
+As described in :ref:`build-from-source`, the file ``meson.options``
+lists the supported build options. To build against CIAO you set::
 
-  % ./scripts/use_ciao_config
-  Found XSPEC version: 12.12.0
-  Updating setup.cfg
-  % git diff setup.cfg
-  ...
+    build-group=false
+    build-stk=false
+    build-region=false
+    build-wcssubs=false
+    region-prefix=$CONDA_PREFIX
+    wcssubs-prefix=$CONDA_PREFIX
+    xspec-prefix=$CONDA_PREFIX
 
-Otherwise the file can be edited manually. First find out what
-XSPEC version is present with::
+Unfortunately each option has to be supplied separately using the
+syntax ``-Csetup-args=-D<value>``, which leads to a final installation
+line of::
 
-  % conda list xspec-modelsonly --json | grep version
-      "version": "12.12.0"
+    pip install . -Csetup-args=-Dbuild-group=false \
+      -Csetup-args=-Dbuild-stk=false \
+      -Csetup-args=-Dbuild-region=false \
+      -Csetup-args=-Dbuild-wcssubs=false \
+      -Csetup-args=-Dregion-prefix=$CONDA_PREFIX \
+      -Csetup-args=-Dwcssubs-prefix=$CONDA_PREFIX \
+      -Csetup-args=-Dxspec-prefix=$CONDA_PREFIX
 
-then change the ``setup.cfg`` to change the following lines, noting
-that the `${ASCDS_INSTALL}` environment variable **must** be
-replaced by its actual value, and the ``xspec_version`` line
-should be updated to match the output above::
+The ``scripts/make_build_args_ciao`` script can simplify this::
 
-    bdist_wheel = sherpa_config xspec_config bdist_wheel
+    pip install . $(scripts/make_build_args_ciao)
 
-    install_dir=${ASCDS_INSTALL}
+However, as a developer (after all, this is the "Contributing to Sherpa development"
+section) you probably want to install in editable mode.
+Without editable mode, you might run into `ImportError while loading conftest`
+because `conftest.py` will exist twice - in the source tree and in the installed code.
+The meson build system will automatically re-build the extension modules when they
+are imported. That means two things:
 
-    configure=None
+1. You can edit the source code and then re-run the tests without having to re-install Sherpa manually.
+2. By default `pip` creates an isolated build environment and installs any missing dependencies
+   (e.g. `ninja` which is used by meson) there. When re-building it will look for a
+   temporary directory that no longer exists. Instead, install mason/ninja in the conda environment and then use the `--no-build-isolation` option to `pip`::
 
-    disable-group=True
-    disable-stk=True
-
-    fftw=local
-    fftw-include_dirs=${ASCDS_INSTALL}/include
-    fftw-lib-dirs=${ASCDS_INSTALL}/lib
-    fftw-libraries=fftw3
-
-    region=local
-    region-include_dirs=${ASCDS_INSTALL}/include
-    region-lib-dirs=${ASCDS_INSTALL}/lib
-    region-libraries=region ascdm
-    region-use-cxc-parser=True
-
-    wcs=local
-    wcs-include-dirs=${ASCDS_INSTALL}/include
-    wcs-lib-dirs=${ASCDS_INSTALL}/lib
-    wcs-libraries=wcs
-
-    with-xspec=True
-    xspec_version = 12.12.0
-    xspec_lib_dirs = ${ASCDS_INSTALL}/lib
-    xspec_include_dirs = ${ASCDS_INSTALL}/include
-
-.. note::
-   The XSPEC version may include the patch level, such as ``12.12.0e``,
-   and this can be included in the configuration file.
-
-To avoid accidentally committing the modified ``setup.cfg`` into git,
-the file can be marked as "assumed unchanged".
-
-::
-
-    git update-index --assume-unchanged setup.cfg
-
-After these steps, Sherpa can be built from source::
-
-    pip install .
+    pip install -e . --no-build-isolation $(scripts/make_build_args_ciao)
 
 .. warning::
 
@@ -290,7 +266,8 @@ It can query the Zenodo API, but it also contains a list of known
 releases in the ``sherpa._get_citation_hardcoded`` routine. To add
 to this list (for when there's been a new release), run the
 ``scripts/make_zenodo_release.py`` script with the version number
-and add the screen output to the list in ``_get_citation_hardcoded``.
+and add the screen output to the list in ``_get_citation_hardcoded``,
+which is in the file ``sherpa/__init__.py``.
 
 For example, using release 4.12.2 would create (the author list has been
 simplified)::
@@ -346,7 +323,7 @@ Update the XSPEC bindings?
 --------------------------
 
 The :py:mod:`sherpa.astro.xspec` module currently supports
-:term:`XSPEC` versions 12.14.0, 12.13.1, 12.13.0, 12.12.1, and 12.12.0.
+:term:`XSPEC` versions 13.0.1, 13.0.0, 12.15.1, 12.15.0, 12.14.1, 12.14.0, 12.13.1, and 12.13.0.
 It may build against newer versions, but if it does it will not provide
 access to any new models in the release. The following sections of the
 `XSPEC manual
@@ -355,7 +332,7 @@ should be reviewed: `Appendix F: Using the XSPEC Models Library in
 Other Programs
 <https://heasarc.gsfc.nasa.gov/docs/xanadu/xspec/manual/XSappendixExternal.html>`_,
 and `Appendix C: Adding Models to XSPEC
-<http://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSappendixLocal.html>`_.
+<https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSappendixLocal.html>`_.
 
 The ``spectral/manager/model.dat`` file provided by XSPEC - normally
 in the parent directory of the ``HEADAS`` environment variable - defines
@@ -369,7 +346,7 @@ Checking against a previous XSPEC version
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 If you have a version of Sherpa compiled with a previous XSPEC
-version then you can use three helper scripts:
+version then you can use four helper scripts:
 
 #. ``scripts/check_xspec_update.py``
 
@@ -392,18 +369,29 @@ version then you can use three helper scripts:
    It is strongly suggested that the ordering from this routine
    is used, as it makes it easier to validate changes over time.
 
-   One issue is that this script can not identify which lines need be
-   enclosed in a ``#if def XSPEC_x_y_z`` block, so care needs to be
-   taken when updating the ``_xspec.cc`` file with this output.
+   The script uses the existing ``_xspec.cc`` file to identify
+   the list of symbols that depend on the XSPEC version. There
+   is an attempt to merge any new symbols in with existing ones,
+   but there may be times when an extra ``#ifdef`` line is added
+   which could have been avoided (it is not worth the complexity
+   in the script to avoid this).
 
 #. ``scripts/add_xspec_model.py``
 
    This will report the basic code needed to be added to both
    the compiled code (``sherpa/astro/xspec/src/_xspec.cc``) and
-   Python (``sherpa/astro/xspec/__init__.py``). Note that it
-   does not deal with conditional compilation, the need to
-   add a decorator to the Python class, or missing documentation
-   for the class.
+   Python (``sherpa/astro/xspec/__init__.py``). The Python code
+   lacks documentation and some values either need adding (e.g.
+   the Sherpa version) or links checked and possibly updated (due
+   to the way that XSPEC models are documented). The compiled code
+   can likely be ignored since `update_xspec_functions.py` should
+   be all that is needed, but it is displayed as a safety check.
+
+#. ``scripts/update_xspec_docs.py``
+
+   This will report the suggested contents for the
+   ``docs/model_classes/astro_xspec.rst`` given a ``model.dat`` file
+   from XSPEC.
 
 These routines are designed to simplify the process but are not
 guaranteed to handle all cases (as the model.dat file syntax is not
@@ -432,39 +420,41 @@ Sherpa and XSPEC versions)::
 The list of function definitions, needed in ``_xspec.cc``, can be
 generated::
 
-  % ./scripts/update_xspec_functions.py ~/local/heasoft-6.31/spectral/manager/model.dat
-    XSPECMODELFCT_C_NORM(C_agauss, 3),               // XSagauss
-    XSPECMODELFCT_NORM(agnsed, 16),                  // XSagnsed
-    XSPECMODELFCT_NORM(agnslim, 15),                 // XSagnslim
-    XSPECMODELFCT_C_NORM(C_apec, 4),                 // XSapec
+  % ./scripts/update_xspec_functions.py 12.13.0 ~/local/heasoft-6.31/spectral/manager/model.dat
+    // Start model definitions
+
+    XSPECMODELFCT_C(C_agauss, 3),                    // XSagauss
+    XSPECMODELFCT(agnsed, 16),                       // XSagnsed
+    XSPECMODELFCT(agnslim, 15),                      // XSagnslim
+    XSPECMODELFCT_C(C_apec, 4),                      // XSapec
     ...
     XSPECMODELFCT_CON(C_zashift, 1),                 // XSzashift
     XSPECMODELFCT_CON(C_zmshift, 1),                 // XSzmshift
 
-    XSPECMODELFCT_C_NORM(beckerwolff, 13),           // XSbwcycl
+    XSPECMODELFCT_C(beckerwolff, 13),                // XSbwcycl
 
-Please note that this output needs to be reviewed as it can not
-identify which lines are conditional on the XSPEC version.
+    // Emd model definitions
+
+Please note that this output needs to be reviewed as it relies on the
+existing ``_xspec.cc`` file to determine the version-specific models.
 
 Although the ``wdem`` model is included in the XSPEC models, here is
 how the ``add_xspec_model.py`` script can be used for those models
 noted as not being supported::
 
-  % ./scripts/add_xspec_model.py ~/local/heasoft-6.31/spectral/manager/model.dat wdem
+  % ./scripts/add_xspec_model.py 12.13.0 ~/local/heasoft-6.31/spectral/manager/model.dat wdem --allow_exists
   # C++ code for sherpa/astro/xspec/src/_xspec.cc
 
   // Includes
+
+  #include "sherpa/astro/xspec_extension.hh"
 
   #include <iostream>
 
   #include <xsTypes.h>
   #include <XSFunctions/Utilities/funcType.h>
 
-  #define XSPEC_12_12_0
-  #define XSPEC_12_12_1
   #define XSPEC_12_13_0
-
-  #include "sherpa/astro/xspec_extension.hh"
 
   // Defines
 
@@ -476,7 +466,7 @@ noted as not being supported::
   extern "C" {
     XSCCall wDem;
     void C_wDem(const double* energy, int nFlux, const double* params, int spectrumNumber, double* flux, double* fluxError, const char* initStr) {
-      const size_t nPar = 8;
+      const size_t nPar = 7;
       cppModelWrapper(energy, nFlux, params, spectrumNumber, flux, fluxError, initStr, nPar, wDem);
     }
   }
@@ -484,7 +474,7 @@ noted as not being supported::
   // Wrapper
 
   static PyMethodDef Wrappers[] = {
-    XSPECMODELFCT_C_NORM(C_wDem, 8),
+    XSPECMODELFCT_C_NORM(C_wDem, 7),
     { NULL, NULL, 0, NULL }
   };
 
@@ -507,10 +497,16 @@ noted as not being supported::
   # Python code for sherpa/astro/xspec/__init__.py
 
 
+  @version_at_least("12.13.0")
   class XSwdem(XSAdditiveModel):
-      """XSPEC AdditiveModel: wdem
+      """The XSPEC wdem model:  TBD
 
-      Parameters
+      The model is described at [1]_.
+
+      .. versionadded: ???
+         This model requires XSPEC 12.13.0 or later.
+
+      Attributes
       ----------
       Tmax
       beta
@@ -521,8 +517,14 @@ noted as not being supported::
       switch
       norm
 
+      References
+      ----------
+
+      .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelWdem.html
+
       """
-      _calc = _models.C_wDem
+
+      __function__ = "C_wDem"
 
       def __init__(self, name='wdem'):
           self.Tmax = XSParameter(name, 'Tmax', 1.0, min=0.01, max=10.0, hard_min=0.01, hard_max=20.0, units='keV')
@@ -544,7 +546,7 @@ This code then can then be added to
 pass.
 
 .. note::
-   The output from ``add_xspec_model.py`` is designed for XSPEC user
+   The output from ``add_xspec_model.py`` is primarily designed for XSPEC user
    models, and so contains output that either is not needed or is
    already included in the ``_xspec.cc`` file.
 
@@ -555,45 +557,24 @@ The following steps are needed to update to a newer version, and
 assume that you have the new version of XSPEC, or its model library,
 available.
 
-#. Add a new version define in ``helpers/xspec_config.py``.
+#. Add a new version define in ``scripts/xspec.py``.
 
-   Current version: `helpers/xspec_config.py <https://github.com/sherpa/sherpa/blob/master/helpers/xspec_config.py>`_.
+   Current version: `scripts/xspec.py <https://github.com/sherpa/sherpa/blob/main/scripts/xspec.py>`_.
 
-   When adding support for XSPEC 12.12.1, the top-level
-   ``SUPPORTED_VERSIONS`` list was changed to include the triple
-   ``(12, 12, 1)``::
-
-     SUPPORTED_VERSIONS = [(12, 12, 0), (12, 12, 1)]
-
-   This list is used to select which functions to include when
-   compiling the C++ interface code. For reference, the defines are
-   named ``XSPEC_<a>_<b>_<c>`` for each supported XSPEC release
-   ``<a>.<b>.<c>`` (the XSPEC patch level is not included).
-
-   .. note:: The Sherpa build system requires that the user indicate the
-	     version of XSPEC being used, via the ``xspec_config.xspec_version``
-	     setting in their ``setup.cfg`` file (as attempts to identify
-	     this value automatically were not successful). This version is
-	     the value used in the checks in ``helpers/xspec_config.py``.
-
-#. Add the new version to ``sherpa/astro/utils/xspec.py``
-
-   The ``models_to_compiled`` routine also contains a ``SUPPORTED_VERSIONS``
-   list which should be kept in sync with the version in
-   ``xspec_config.py``.
+   Update the :py:attr:`~sherpa.astro.utils.xspec.SUPPORTED_VERSIONS` list
+   to include the latest version as a triple (e.g. ``(12, 15, 1)``).
+   Note that ``scripts/xspec.py`` is automatically copied to
+   ``sherpa/astro/utils/xspec.py`` by the build system (this is to
+   avoid a code mis-match while still allowing the code to be used to
+   build Sherpa).
 
 #. Attempt to build the XSPEC interface with::
 
-     pip install -e . --verbose
+     pip install -e . --no-build-isolation --verbose \
+       -Csetup-args=-Dxspec-prefix=$HEADAS
 
-   This requires that the ``xspec_config`` section of the ``setup.cfg``
-   file has been set up correctly for the new XSPEC release. The exact
-   settings depend on how XSPEC was built (e.g. model only or as a
-   full application), and are described in the
-   :ref:`building XSPEC <build-xspec>` documentation. The most-common
-   changes are that the version numbers of the ``CCfits``, ``wcslib``,
-   and ``hdsp`` libraries need updating, and these can be checked by
-   looking in ``$HEADAS/lib``.
+   See the :ref:`building XSPEC <build-xspec>` documentation for more
+   details.
 
    If the build succeeds, you can check that it has worked by directly
    importing the XSPEC module, such as with the following, which should
@@ -663,7 +644,7 @@ available.
 
    The parameter lines will mostly look like this: parameter name,
    unit string (is often ``" "``), the default value, the hard and then
-   soft minimum, then the soft ahd hard maximum, and then a value used
+   soft minimum, then the soft and hard maximum, and then a value used
    by the XSPEC optimiser, but we only care about if it is negative
    (which indicates that the parameter should be frozen by default).
    The other common variant is the "flag" parameter - that is, a
@@ -682,7 +663,7 @@ available.
 
    a. ``sherpa/astro/xspec/src/_xspec.cc``
 
-      Current version: `sherpa/astro/xspec/src/_xspec.cc <https://github.com/sherpa/sherpa/blob/master/sherpa/astro/xspec/src/_xspec.cc>`_.
+      Current version: `sherpa/astro/xspec/src/_xspec.cc <https://github.com/sherpa/sherpa/blob/main/sherpa/astro/xspec/src/_xspec.cc>`_.
 
       New functions are added to the ``XspecMethods`` array, using
       macros defined in
@@ -693,7 +674,7 @@ available.
       As an example::
 
         #ifdef XSPEC_12_12_0
-	  XSPECMODELFCT_C_NORM(C_wDem, 8),                 // XSwdem
+	  XSPECMODELFCT_C(C_wDem, 7),                      // XSwdem
         #endif
 
       adds support for the ``C_wDem`` function, but only for XSPEC
@@ -711,13 +692,13 @@ available.
       this particular example has been removed from the code)::
 
         #ifdef XSPEC_12_10_0
-          XSPECMODELFCT_C_NORM(C_nsmaxg, 6),               // XSnsmaxg
+          XSPECMODELFCT_C(C_nsmaxg, 5),                    // XSnsmaxg
         #else
-          XSPECMODELFCT_NORM(nsmaxg, 6),                   // XSnsmaxg
+          XSPECMODELFCT(nsmaxg, 5),                        // XSnsmaxg
         #endif
 
       The remaining pieces are the choice of macro
-      (e.g. ``XSPECMODELFCT_NORM`` or ``XSPECMODELFCT_C_NORM``) and
+      (e.g. ``XSPECMODELFCT`` or ``XSPECMODELFCT_C``) and
       the value for the second argument.  The macro depends on the
       model type and the name of the function (which defines the
       interface that XSPEC provides for the model, such as single- or
@@ -729,10 +710,14 @@ available.
 
       The numeric argument to the template defines the number of
       parameters supported by the model once in Sherpa, and should
-      equal the value given in the ``model.dat`` file for
-      multiplicative and convolution style models, and one larger than
-      this for additive models (i.e. those which use a macro that ends
-      in ``_NORM``).
+      equal the value given in the ``model.dat`` file for all supported
+      models.
+
+       .. note::
+
+	  Prior to Sherpa 4.18.0 the additive models needed to be sent
+	  an extra value to represent the normalization, and used a
+	  macro name that ended in ``_NORM``.
 
       As an example, the following three models from ``model.dat``::
 
@@ -742,7 +727,7 @@ available.
 
       are encoded as (ignoring any pre-processor directives)::
 
-        XSPECMODELFCT_C_NORM(C_apec, 4),                 // XSapec
+        XSPECMODELFCT_C(C_apec, 3),                      // XSapec
         XSPECMODELFCT(xsphab, 1),                        // XSphabs
         XSPECMODELFCT_CON(C_gsmooth, 2),                 // XSgsmooth
 
@@ -754,10 +739,9 @@ available.
 	...
 	// End model definitions
 
-      markers. However, the script **can not** determine the state of
-      each symbol (e.g. whether it needs to be protected by a version
-      check, as discussed earlier), or to add further notes, so care
-      needs to be taken to update this information.
+      markers. The existing ``_xspec.cc`` file is used to identify
+      version contraints on each symbol, but the output should be
+      reviewed.
 
       Those models that do not use the ``_C`` version of the macro (or,
       for convolution-style models, have to use
@@ -777,12 +761,9 @@ available.
       build Sherpa: the compiler should fail with an indication of
       what symbol names are missing.
 
-      .. note:: Ideally we would have a sensible ordering for the declarations in this
-		file, but at present it is ad-hoc.
-
    b. ``sherpa/astro/xspec/__init__.py``
 
-      Current version: `sherpa/astro/xspec/__init__.py <https://github.com/sherpa/sherpa/blob/master/sherpa/astro/xspec/__init__.py>`_.
+      Current version: `sherpa/astro/xspec/__init__.py <https://github.com/sherpa/sherpa/blob/main/sherpa/astro/xspec/__init__.py>`_.
 
       This is where the Python classes are added for additive and multiplicative
       models. The code additions are defined by the model and parameter
@@ -825,7 +806,7 @@ available.
 
    c. ``sherpa/astro/xspec/tests/test_xspec.py``
 
-      Current version: `sherpa/astro/xspec/tests/test_xspec.py <https://github.com/sherpa/sherpa/blob/master/sherpa/astro/xspec/tests/test_xspec.py>`_.
+      Current version: `sherpa/astro/xspec/tests/test_xspec.py <https://github.com/sherpa/sherpa/blob/main/sherpa/astro/xspec/tests/test_xspec.py>`_.
 
       The ``XSPEC_MODELS_COUNT`` version should be increased by the number
       of models classes added to ``__init__.py``.
@@ -838,23 +819,34 @@ available.
 
    d. ``docs/model_classes/astro_xspec.rst``
 
-      Current version: `docs/model_classes/astro_xspec.rst <https://github.com/sherpa/sherpa/blob/master/docs/model_classes/astro_xspec.rst>`_.
+      Current version: `docs/model_classes/astro_xspec.rst <https://github.com/sherpa/sherpa/blob/main/docs/model_classes/astro_xspec.rst>`_.
 
       New models should be added to both the ``Classes`` rubric - sorted
       by addtive and then multiplicative models, using an alphabetical
       sorting - and to the appropriate ``inheritance-diagram`` rule.
+
+      The ``scripts/update_xspec_docs.py`` script will create the
+      contents of most of the file (from the ``.. rubric:: Classes``
+      line onwards).
 
 #. Documentation updates
 
    The ``docs/indices.rst`` file should be updated to add the new version
    to the list of supported versions, under the :term:`XSPEC` term, and
    ``docs/developer/index.rst`` also lists the supported versions
-   (:ref:`developer-update-xspec`). The installation page ``docs/install.rst`` should
-   be updated to add an entry for the ``setup.cfg`` changes in
-   :ref:`build-xspec`.
+   (:ref:`developer-update-xspec`). The :ref:`build-xspec` section
+   should be reviewed.
 
    The ``sherpa/astro/xspec/__init__.py`` file also lists the supported
    XSPEC versions.
+
+#. Should new XSPEC models use caching?
+
+   By default, the generated code does not say anything special about caching, so new
+   models will be cached as usual. Once the models are added, you can run
+   ``pytest --run-speed sherpa/astro/xspec/tests/test_xspec_caching_performance.py``
+   to see if the models are cached. If caching slows down the run, the test may fail.
+   See notes in ``sherpa/astro/xspec/tests/test_xspec_caching_performance.py`` for details.
 
 Never forget to update the year of the copyright notice?
 --------------------------------------------------------
@@ -881,7 +873,7 @@ Adding typing statements
 
 Typing rules, such as::
 
-  def random(rng: Optional[RandomType]) -> float:
+  def random(rng: RandomType | None) -> float:
 
 are being added to the Sherpa code base to see if they improve the
 maintenance and development of Sherpa. This is an incremental process
@@ -1058,13 +1050,6 @@ to see if they are 1D and have the correct size. Some fields may have
 extra checks, such as the `~sherpa.astro.data.DataPHA.grouping` and
 `~sherpa.astro.data.DataPHA.quality` columns for PHA data which
 are converted to integer values.
-
-One example of incomplete validation is that the
-`~sherpa.astro.data.DataPHA.bin_lo` and
-`~sherpa.astro.data.DataPHA.bin_hi` fields are not checked to ensure
-that both are set, or that they are in descending order, that the
-``bin_hi`` value is always larger than the correspondnig ``bin_lo``
-value, or that there are no overlapping bins.
 
 .. _data_design_errors:
 
@@ -1341,7 +1326,7 @@ We can view the model plot object::
     xlabel = x
     ylabel = y
     title  = Model
-    histo_prefs = {'xerrorbars': False, 'yerrorbars': False, ..., 'linecolor': None}
+    histo_prefs = {'xlog': False, 'ylog': False, ...}
 
 
 .. _dataimg_coords:
@@ -1468,8 +1453,6 @@ pixels. It is defined as ``(nx1, nx0)``, and so matches the ndarray
   array([1.80277564, 1.11803399, 1.11803399, 1.80277564, 1.5       ,
          0.5       , 0.5       , 1.5       , 1.80277564, 1.11803399,
          1.11803399, 1.80277564])
-  >>> d.get_axes()
-  (array([1., 2., 3., 4.]), array([1., 2., 3.]))
   >>> d.get_dims()
   (4, 3)
 
@@ -1510,11 +1493,9 @@ represents the conversion sent to the ``sky`` argument, and so get the
 independent axis in the converted system with the
 `~sherpa.astro.data.DataIMG.set_coord` method:
 
-  >>> d.get_axes()
-  (array([1., 2., 3.]), array([1., 2.]))
+  >>> d.indep
+  (array([1, 2, 3, 1, 2, 3]), array([1, 1, 1, 2, 2, 2]))
   >>> d.set_coord("physical")
-  >>> d.get_axes()
-  (array([1000., 1002., 1004.]), array([2000., 2002.]))
   >>> d.indep
   (array([1000., 1002., 1004., 1000., 1002., 1004.]), array([2000., 2000., 2000., 2002., 2002., 2002.]))
 
@@ -1535,6 +1516,6 @@ systems. This has been changed so that the original independent axes
 are now stored in the object, in the ``_orig_indep_axis`` attribute,
 and this is now used whenever the coordinate system is changed. This
 does increase the memory size of a `~sherpa.astro.data.DataIMG` object, and makes it
-harder to load in picked files created with an old Sherpa version (the
+harder to load in pickled files created with an old Sherpa version (the
 code will do its best to create the necessary information but it is
 not guaranteed to work well in all cases).

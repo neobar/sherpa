@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2008, 2015 - 2017, 2019 - 2024
+#  Copyright (C) 2008, 2015-2017, 2019-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -93,12 +93,12 @@ Notebook support
 
 The Data objects support the rich display protocol of IPython, with
 HTML display of a table of information highlighting the relevant data.
-Examples can be found at [NoteBook]_.
+Examples can be found at [1]_.
 
 References
 ----------
 
-.. [NoteBook] https://sherpa.readthedocs.io/en/latest/NotebookSupport.html
+.. [1] https://sherpa.readthedocs.io/en/latest/NotebookSupport.html
 
 Examples
 --------
@@ -117,9 +117,9 @@ dependent axis (``y``) then filter to select only those values between
 """
 
 from abc import ABCMeta
+from collections.abc import Sequence
 import logging
-from typing import Any, Literal, Optional, Sequence, Union, \
-    overload
+from typing import Any, Literal, overload
 import warnings
 
 import numpy as np
@@ -154,7 +154,7 @@ def _check(array: None) -> None:
 def _check(array: ArrayType) -> np.ndarray:
     ...
 
-def _check(array):
+def _check(array: ArrayType | None) -> np.ndarray | None:
     """Ensure the data is a 1D array, or can be converted to one."""
 
     # Special case support for None.
@@ -186,7 +186,7 @@ def _check_nomask(array: None) -> None:
 def _check_nomask(array: ArrayType) -> np.ndarray:
     ...
 
-def _check_nomask(array):
+def _check_nomask(array: ArrayType | None) -> np.ndarray | None:
     if hasattr(array, 'mask'):
         warnings.warn(f'Input array {array} has a mask attribute. Because masks are supported for dependent variables only the mask attribute of the independent array is ignored and values `behind the mask` are used.')
 
@@ -204,7 +204,8 @@ def _check_dep(array: None) -> tuple[None, Literal[True]]:
 def _check_dep(array: ArrayType) -> tuple[np.ndarray, bool]:
     ...
 
-def _check_dep(array):
+def _check_dep(array: ArrayType | None
+               ) -> tuple[None, Literal[True]] | tuple[np.ndarray, bool]:
     if not hasattr(array, 'mask'):
         return _check(array), True
 
@@ -591,10 +592,10 @@ class Filter:
 
     """
     def __init__(self) -> None:
-        self._mask: Union[np.ndarray, bool] = True
+        self._mask: np.ndarray | bool = True
 
     @property
-    def mask(self) -> Union[np.ndarray, bool]:
+    def mask(self) -> np.ndarray | bool:
         """Mask array for dependent variable
 
         Returns
@@ -604,7 +605,7 @@ class Filter:
         return self._mask
 
     @mask.setter
-    def mask(self, val: Union[ArrayType, bool]) -> None:
+    def mask(self, val: ArrayType | bool) -> None:
         if val is None:
             raise DataErr('ismask')
 
@@ -648,7 +649,9 @@ class Filter:
     def apply(self, array: ArrayType) -> np.ndarray:
         ...
 
-    def apply(self, array):
+    def apply(self,
+              array: ArrayType | None
+              ) -> np.ndarray | None:
         """Apply this filter to an array
 
         Parameters
@@ -708,11 +711,11 @@ class Filter:
 
         Parameters
         ----------
-        mins : sequence of values
+        mins : sequence
            The minimum value of the valid range (elements may be None
            to indicate no lower bound). When not None, it is treated
            as an inclusive limit, so points >= min are included.
-        maxes : sequence of values
+        maxes : sequence
            The maximum value of the valid range (elements may be None
            to indicate no upper bound). It is treated as an inclusive
            limit (points <= max) when integrated is False, and an
@@ -871,21 +874,20 @@ class Data(NoNewAttributesAfterInit, BaseData):
     is set or changed.
     """
 
-    _y: Optional[np.ndarray] = None
-    _size: Optional[int] = None
-    _staterror: Optional[np.ndarray] = None
-    _syserror: Optional[np.ndarray] = None
+    _y: np.ndarray | None = None
+    _size: int | None = None
+    _staterror: np.ndarray | None = None
+    _syserror: np.ndarray | None = None
 
-    ndim: Optional[int] = None
+    ndim: int | None = None
     "The dimensionality of the dataset, if defined, or None."
 
     def __init__(self,
                  name: str,
-                 indep: Union[Sequence[ArrayType],
-                              Sequence[None]],
-                 y: Optional[ArrayType],
-                 staterror: Optional[ArrayType] = None,
-                 syserror: Optional[ArrayType] = None
+                 indep: Sequence[ArrayType] | Sequence[None],
+                 y: ArrayType | None,
+                 staterror: ArrayType | None = None,
+                 syserror: ArrayType | None = None
                  ) -> None:
         self.name = name
         self._data_space = self._init_data_space(Filter(), *indep)
@@ -958,7 +960,7 @@ class Data(NoNewAttributesAfterInit, BaseData):
 
     def _set_related(self,
                      attr: str,
-                     val: Optional[ArrayType],
+                     val: ArrayType | None,
                      check_mask: bool = True,
                      **kwargs) -> None:
         """Set a field that must match the independent axes size.
@@ -1002,7 +1004,7 @@ class Data(NoNewAttributesAfterInit, BaseData):
         setattr(self, f"_{attr}", vals)
 
     @property
-    def y(self) -> Optional[np.ndarray]:
+    def y(self) -> np.ndarray | None:
         """The dependent axis.
 
         If set, it must match the size of the independent axes.
@@ -1014,7 +1016,7 @@ class Data(NoNewAttributesAfterInit, BaseData):
         self._set_related("y", val, check_mask=False)
 
     @property
-    def size(self) -> Optional[int]:
+    def size(self) -> int | None:
         """The number of elements in the data set.
 
         Returns
@@ -1036,18 +1038,18 @@ class Data(NoNewAttributesAfterInit, BaseData):
         return self.size
 
     @property
-    def dep(self) -> Optional[np.ndarray]:
+    def dep(self) -> np.ndarray | None:
         """
         Left for compatibility with older versions
         """
         return self.y
 
     @dep.setter
-    def dep(self, val: Optional[ArrayType]) -> None:
+    def dep(self, val: ArrayType | None) -> None:
         self.y = val
 
     @property
-    def mask(self) -> Union[np.ndarray, bool]:
+    def mask(self) -> np.ndarray | bool:
         """
         Mask array for dependent variable
 
@@ -1058,7 +1060,7 @@ class Data(NoNewAttributesAfterInit, BaseData):
         return self._data_space.filter.mask
 
     @mask.setter
-    def mask(self, val: Union[ArrayType, bool]) -> None:
+    def mask(self, val: ArrayType | bool) -> None:
 
         # If we have a scalar then
         # - we do not check sizes (as it's possible to set even though
@@ -1110,8 +1112,7 @@ class Data(NoNewAttributesAfterInit, BaseData):
 
     @property
     def indep(self
-              ) -> Union[tuple[np.ndarray, ...],
-                         tuple[None, ...]]:
+              ) -> tuple[np.ndarray, ...] | tuple[None, ...]:
         """The grid of the data space associated with this data set.
 
         When set, the field must be set to a tuple, even for a
@@ -1132,8 +1133,7 @@ class Data(NoNewAttributesAfterInit, BaseData):
 
     @indep.setter
     def indep(self,
-              val: Union[tuple[ArrayType, ...],
-                         tuple[None, ...]]
+              val: tuple[ArrayType, ...] | tuple[None, ...]
               ) -> None:
 
         # This is a low-level check so raise a normal Python error
@@ -1151,8 +1151,7 @@ class Data(NoNewAttributesAfterInit, BaseData):
 
     def get_indep(self,
                   filter: bool = False
-                  ) -> Union[tuple[np.ndarray, ...],
-                             tuple[None, ...]]:
+                  ) -> tuple[np.ndarray, ...] | tuple[None, ...]:
         """Return the independent axes of a data set.
 
         Parameters
@@ -1175,14 +1174,13 @@ class Data(NoNewAttributesAfterInit, BaseData):
         return self._data_space.get(filter).grid
 
     def set_indep(self,
-                  val: Union[tuple[ArrayType, ...],
-                             tuple[None, ...]]
+                  val: tuple[ArrayType, ...] | tuple[None, ...]
                   ) -> None:
         self.indep = val
 
     def get_dep(self,
                 filter: bool = False
-                ) -> Optional[np.ndarray]:
+                ) -> np.ndarray | None:
         """Return the dependent axis of a data set.
 
         Parameters
@@ -1212,7 +1210,7 @@ class Data(NoNewAttributesAfterInit, BaseData):
         return dep
 
     # Do we want to allow val to be None?
-    def set_dep(self, val: Union[ArrayType, float]) -> None:
+    def set_dep(self, val: ArrayType | float) -> None:
         """
         Set the dependent variable values.
 
@@ -1281,7 +1279,7 @@ class Data(NoNewAttributesAfterInit, BaseData):
         return (y, y2)
 
     @property
-    def staterror(self) -> Optional[np.ndarray]:
+    def staterror(self) -> np.ndarray | None:
         """The statistical error on the dependent axis, if set.
 
         This must match the size of the independent axis.
@@ -1293,7 +1291,7 @@ class Data(NoNewAttributesAfterInit, BaseData):
         self._set_related("staterror", val)
 
     @property
-    def syserror(self) -> Optional[np.ndarray]:
+    def syserror(self) -> np.ndarray | None:
         """The systematic error on the dependent axis, if set.
 
         This must match the size of the independent axis.
@@ -1306,8 +1304,8 @@ class Data(NoNewAttributesAfterInit, BaseData):
 
     def get_staterror(self,
                       filter: bool = False,
-                      staterrfunc: Optional[StatErrFunc] = None
-                      ) -> Optional[ArrayType]:
+                      staterrfunc: StatErrFunc | None = None
+                      ) -> ArrayType | None:
         """Return the statistical error on the dependent axis of a data set.
 
         Parameters
@@ -1346,7 +1344,7 @@ class Data(NoNewAttributesAfterInit, BaseData):
 
     def get_syserror(self,
                      filter: bool = False
-                     ) -> Optional[np.ndarray]:
+                     ) -> np.ndarray | None:
         """Return the systematic error on the dependent axis of a data set.
 
         Parameters
@@ -1466,7 +1464,9 @@ class Data(NoNewAttributesAfterInit, BaseData):
     def apply_filter(self, data: ArrayType) -> np.ndarray:
         ...
 
-    def apply_filter(self, data):
+    def apply_filter(self,
+                     data: ArrayType | None
+                     ) -> np.ndarray | None:
         if data is None:
             return None
 
@@ -1516,21 +1516,21 @@ class Data(NoNewAttributesAfterInit, BaseData):
         self._can_apply_model(modelfunc)
         return modelfunc(*self.get_indep(filter=True))
 
-    def to_guess(self) -> tuple[Optional[np.ndarray], ...]:
+    def to_guess(self) -> tuple[np.ndarray | None, ...]:
 
         # Should this also check whether the independent and dependent
         # axes are set?
         #
-        arrays: list[Optional[np.ndarray]]
+        arrays: list[np.ndarray | None]
         arrays = [self.get_y(filter=True, yfunc=None)]
         arrays.extend(self.get_indep(True))
         return tuple(arrays)
 
     def to_fit(self,
-               staterrfunc: Optional[StatErrFunc] = None
-               ) -> tuple[Optional[np.ndarray],
-                          Optional[ArrayType],
-                          Optional[np.ndarray]]:
+               staterrfunc: StatErrFunc | None = None
+               ) -> tuple[np.ndarray | None,
+                          ArrayType | None,
+                          np.ndarray | None]:
         return (self.get_dep(True),
                 self.get_staterror(True, staterrfunc),
                 self.get_syserror(True))
@@ -1625,10 +1625,10 @@ class DataSimulFit(NoNewAttributesAfterInit):
         return np.concatenate(all_model)
 
     def to_fit(self,
-               staterrfunc: Optional[StatErrFunc] = None
+               staterrfunc: StatErrFunc | None = None
                ) -> tuple[np.ndarray,
-                          Optional[np.ndarray],
-                          Optional[np.ndarray]]:
+                          np.ndarray | None,
+                          np.ndarray | None]:
         total_dep = []
         total_staterror = []
         total_syserror = []
@@ -1674,7 +1674,7 @@ class DataSimulFit(NoNewAttributesAfterInit):
     #
     def to_plot(self,
                 yfunc=None,
-                staterrfunc: Optional[StatErrFunc] = None
+                staterrfunc: StatErrFunc | None = None
                 ):
         return self.datasets[0].to_plot(yfunc.parts[0], staterrfunc)
 
@@ -1701,10 +1701,10 @@ class Data1D(Data):
 
     def __init__(self,
                  name: str,
-                 x: Optional[ArrayType],
-                 y: Optional[ArrayType],
-                 staterror: Optional[ArrayType] = None,
-                 syserror: Optional[ArrayType] = None
+                 x: ArrayType | None,
+                 y: ArrayType | None,
+                 staterror: ArrayType | None = None,
+                 syserror: ArrayType | None = None
                  ) -> None:
         self._xlabel = 'x'
         super().__init__(name, (x, ), y, staterror, syserror)
@@ -1728,9 +1728,9 @@ class Data1D(Data):
 
     def get_x(self,
               filter: bool = False,
-              model: Optional[ModelFunc] = None,
+              model: ModelFunc | None = None,
               use_evaluation_space: bool = False
-              ) -> Optional[np.ndarray]:
+              ) -> np.ndarray | None:
 
         if model is not None:
             mdim = getattr(model, "ndim", None)
@@ -1742,7 +1742,7 @@ class Data1D(Data):
     def get_xerr(self,
                  filter: bool = False,
                  yfunc=None
-                 ) -> Optional[np.ndarray]:
+                 ) -> np.ndarray | None:
         """Return linear view of bin size in independent axis/axes.
 
         Parameters
@@ -1777,7 +1777,7 @@ class Data1D(Data):
         .. versionadded:: 4.17.0
 
         Parameters
-        -------
+        ----------
         label : str
            The new label.
 
@@ -1842,15 +1842,8 @@ class Data1D(Data):
         model_evaluation = yfunc(*self.get_evaluation_indep(filter, yfunc, use_evaluation_space))
         return (y, model_evaluation)
 
-    @overload
-    def get_bounding_mask(self) -> tuple[bool, None]:
-        ...
-
-    @overload
-    def get_bounding_mask(self) -> tuple[np.ndarray, tuple[int]]:
-        ...
-
-    def get_bounding_mask(self):
+    def get_bounding_mask(self
+                          ) -> tuple[np.ndarray, tuple[int]] | tuple[bool, None]:
         mask = self.mask
         size = None
         if np.iterable(self.mask):
@@ -1970,8 +1963,44 @@ class Data1D(Data):
     # The return value is hard to type, so it is skipped at the
     # moment.
     def to_plot(self,
-                yfunc: Optional[ModelFunc] = None,
-                staterrfunc: Optional[StatErrFunc] = None):
+                yfunc: ModelFunc | None = None,
+                staterrfunc: StatErrFunc | None = None):
+        """Get arrays required to make plots
+
+        This method returns all the ingredients to make a plot of the data.
+        It's used internally in Sherpa in the plotting functions, but can also
+        be called by users to obtain just the arrays to perform the
+        plotting themselves, for example with a different plotting package than
+        supported by Sherpa.
+
+        Parameters
+        ----------
+        yfunc : callable or None, optional
+            If `None` the binned and filtered data values are returned. If ``yfunc``
+            is a function, this function is called with the bin positions and the
+            return values of that function are also returned. The purpose of this is to
+            obtain model values evaluated on the data grid.
+        staterrfunc : callable or None, optional
+            If no statistical error has been set, the errors will be calculated
+            by applying this function to the dependent axis of the data set.
+
+        Returns
+        -------
+        x : ndarray
+            Bin mid-points after applying the filter
+        y : ndarray or tuple of two arrays
+            Values in each bin for data. If ``yfunc`` is given, then this is a tuple of
+            two arrays, where the first array holds the data and the second array the evaluated
+            ``yfunc``.
+        yerr : ndarray
+            Uncertainties for the data values
+        xerr : ndarray
+            Half-width of each bin
+        xlabel : str
+            Label for the x axis
+        ylabel : str
+            Label for the y axis
+        """
         # As we introduced models defined on arbitrary grids, the x array can also depend on the
         # model function, at least in principle.
         return (self.get_x(True, yfunc),
@@ -1984,8 +2013,8 @@ class Data1D(Data):
     # The return value is hard to type, so it is skipped at the
     # moment.
     def to_component_plot(self,
-                          yfunc: Optional[ModelFunc] = None,
-                          staterrfunc: Optional[StatErrFunc] = None):
+                          yfunc: ModelFunc | None = None,
+                          staterrfunc: StatErrFunc | None = None):
         # As we introduced models defined on arbitrary grids, the x array can also depend on the
         # model function, at least in principle.
         return (self.get_x(True, yfunc, use_evaluation_space=True),
@@ -1997,9 +2026,9 @@ class Data1D(Data):
 
     def get_evaluation_indep(self,
                              filter: bool = False,
-                             model: Optional[ModelFunc] = None,
+                             model: ModelFunc | None = None,
                              use_evaluation_space: bool = False
-                             ) -> Optional[np.ndarray]:
+                             ) -> np.ndarray | None:
         data_space = self._data_space.get(filter)
         if use_evaluation_space:
             return data_space.for_model(model).grid
@@ -2007,8 +2036,8 @@ class Data1D(Data):
         return data_space.grid
 
     def notice(self,
-               xlo: Optional[float] = None,
-               xhi: Optional[float] = None,
+               xlo: float | None = None,
+               xhi: float | None = None,
                ignore: bool = False) -> None:
         """Notice or ignore the given range.
 
@@ -2059,7 +2088,7 @@ class Data1D(Data):
         Data.notice(self, (xlo,), (xhi,), ignore)
 
     @property
-    def x(self) -> Optional[np.ndarray]:
+    def x(self) -> np.ndarray | None:
         """
         Used for compatibility, in particular for __str__ and __repr__
         """
@@ -2089,10 +2118,10 @@ class Data1DAsymmetricErrs(Data1D):
 
     def __init__(self,
                  name: str,
-                 x: Optional[ArrayType],
-                 y: Optional[ArrayType],
-                 elo: Optional[ArrayType],
-                 ehi: Optional[ArrayType],
+                 x: ArrayType | None,
+                 y: ArrayType | None,
+                 elo: ArrayType | None,
+                 ehi: ArrayType | None,
                  staterror=None,
                  syserror=None
                  ) -> None:
@@ -2140,11 +2169,11 @@ class Data1DInt(Data1D):
 
     def __init__(self,
                  name: str,
-                 xlo: Optional[ArrayType],
-                 xhi: Optional[ArrayType],
-                 y: Optional[ArrayType],
-                 staterror: Optional[ArrayType] = None,
-                 syserror: Optional[ArrayType] = None
+                 xlo: ArrayType | None,
+                 xhi: ArrayType | None,
+                 y: ArrayType | None,
+                 staterror: ArrayType | None = None,
+                 syserror: ArrayType | None = None
                  ) -> None:
 
         # Note: we do not call the superclass here.
@@ -2170,7 +2199,7 @@ class Data1DInt(Data1D):
 
     def get_x(self,
               filter: bool = False,
-              model: Optional[ModelFunc] = None,
+              model: ModelFunc | None = None,
               use_evaluation_space: bool = False
               ) -> np.ndarray:
         indep = self.get_evaluation_indep(filter, model, use_evaluation_space)
@@ -2182,8 +2211,8 @@ class Data1DInt(Data1D):
 
     def get_xerr(self,
                  filter: bool = False,
-                 model: Optional[ModelFunc] = None
-                 ) -> Optional[np.ndarray]:
+                 model: ModelFunc | None = None
+                 ) -> np.ndarray | None:
         """Returns an X "error".
 
         The error value for the independent axis is not well defined
@@ -2282,8 +2311,8 @@ class Data1DInt(Data1D):
                                       format=format, delim=delim)
 
     def notice(self,
-               xlo: Optional[float] = None,
-               xhi: Optional[float] = None,
+               xlo: float | None = None,
+               xhi: float | None = None,
                ignore: bool = False
                ) -> None:
         """Notice or ignore the given range.
@@ -2344,14 +2373,14 @@ class Data1DInt(Data1D):
                     ignore=ignore, integrated=True)
 
     @property
-    def xlo(self) -> Optional[np.ndarray]:
+    def xlo(self) -> np.ndarray | None:
         """
         Property kept for compatibility
         """
         return self._data_space.x_axis.lo
 
     @property
-    def xhi(self) -> Optional[np.ndarray]:
+    def xhi(self) -> np.ndarray | None:
         """
         Property kept for compatibility
         """
@@ -2416,6 +2445,10 @@ class Data2D(Data):
     .. note::
         Sherpa provides the `~sherpa.astro.data.DataIMG` class to handle
         regularly-gridded data more easily.
+
+    .. versionchanged:: 4.19.0
+        The ``get_axis`` method has been removed because it had inconsistent outputs.
+        Use `get_x0` and `get_x1` or `get_indep` instead.
     '''
     _fields: FieldsType = ("name", "x0", "x1", "y", "shape", "staterror", "syserror")
     ndim = 2
@@ -2430,12 +2463,12 @@ class Data2D(Data):
 
     def __init__(self,
                  name: str,
-                 x0: Optional[ArrayType],
-                 x1: Optional[ArrayType],
-                 y: Optional[ArrayType],
-                 shape: Optional[tuple[int, int]] = None,
-                 staterror: Optional[ArrayType] = None,
-                 syserror: Optional[ArrayType] = None
+                 x0: ArrayType | None,
+                 x1: ArrayType | None,
+                 y: ArrayType | None,
+                 shape: tuple[int, int] | None = None,
+                 staterror: ArrayType | None = None,
+                 syserror: ArrayType | None = None
                  ) -> None:
         self.shape = shape
 
@@ -2461,10 +2494,10 @@ class Data2D(Data):
         self._check_data_space(ds)
         return ds
 
-    def get_x0(self, filter: bool = False) -> Optional[np.ndarray]:
+    def get_x0(self, filter: bool = False) -> np.ndarray | None:
         return self._data_space.get(filter).x0
 
-    def get_x1(self, filter: bool = False) -> Optional[np.ndarray]:
+    def get_x1(self, filter: bool = False) -> np.ndarray | None:
         return self._data_space.get(filter).x1
 
     def get_x0label(self) -> str:
@@ -2500,7 +2533,7 @@ class Data2D(Data):
         .. versionadded:: 4.17.0
 
         Parameters
-        -------
+        ----------
         label: str
 
         See Also
@@ -2516,7 +2549,7 @@ class Data2D(Data):
         .. versionadded:: 4.17.0
 
         Parameters
-        -------
+        ----------
         label: str
 
         See Also
@@ -2525,12 +2558,6 @@ class Data2D(Data):
 
         """
         self._x1label = label
-
-    def get_axes(self) -> tuple[np.ndarray, np.ndarray]:
-        self._check_shape()
-        # FIXME: how to filter an axis when self.mask is size of self.y?
-        return (np.arange(self.shape[1]) + 1,
-                np.arange(self.shape[0]) + 1)
 
     def get_dims(self, filter: bool = False) -> tuple[int, ...]:
         if self.size is None:
@@ -2549,9 +2576,8 @@ class Data2D(Data):
         return ''
 
     def get_max_pos(self,
-                    dep: Optional[np.ndarray] = None
-                    ) -> Union[tuple[float, float],
-                               list[tuple[float, float]]]:
+                    dep: np.ndarray | None = None
+                    ) -> tuple[float, float] | list[tuple[float, float]]:
         """Return the coordinates of the maximum value.
 
         Parameters
@@ -2637,24 +2663,24 @@ class Data2D(Data):
             raise DataErr('shape', self.name)
 
     @property
-    def x0(self) -> Optional[np.ndarray]:
+    def x0(self) -> np.ndarray | None:
         """
         kept for compatibility
         """
         return self.get_x0()
 
     @property
-    def x1(self) -> Optional[np.ndarray]:
+    def x1(self) -> np.ndarray | None:
         """
         kept for compatibility
         """
         return self.get_x1()
 
     def notice(self,
-               x0lo: Optional[float] = None,
-               x0hi: Optional[float] = None,
-               x1lo: Optional[float] = None,
-               x1hi: Optional[float] = None,
+               x0lo: float | None = None,
+               x0hi: float | None = None,
+               x1lo: float | None = None,
+               x1hi: float | None = None,
                ignore: bool = False
                ) -> None:
         Data.notice(self, (x0lo, x1lo), (x0hi, x1hi),
@@ -2735,14 +2761,14 @@ class Data2DInt(Data2D):
 
     def __init__(self,
                  name: str,
-                 x0lo: Optional[ArrayType],
-                 x1lo: Optional[ArrayType],
-                 x0hi: Optional[ArrayType],
-                 x1hi: Optional[ArrayType],
-                 y: Optional[ArrayType],
-                 shape: Optional[Sequence[int]] = None,
-                 staterror: Optional[ArrayType] = None,
-                 syserror: Optional[ArrayType] = None
+                 x0lo: ArrayType | None,
+                 x1lo: ArrayType | None,
+                 x0hi: ArrayType | None,
+                 x1hi: ArrayType | None,
+                 y: ArrayType | None,
+                 shape: Sequence[int] | None = None,
+                 staterror: ArrayType | None = None,
+                 syserror: ArrayType | None = None
                  ) -> None:
 
         # Note: we do not call the superclass here.
@@ -2764,51 +2790,51 @@ class Data2DInt(Data2D):
         self._check_data_space(ds)
         return ds
 
-    def get_x0(self, filter: bool = False) -> Optional[np.ndarray]:
+    def get_x0(self, filter: bool = False) -> np.ndarray | None:
         if self.size is None:
             return None
         indep = self._data_space.get(filter)
         return (indep.x0lo + indep.x0hi) / 2.0
 
-    def get_x1(self, filter=False) -> Optional[np.ndarray]:
+    def get_x1(self, filter=False) -> np.ndarray | None:
         if self.size is None:
             return None
         indep = self._data_space.get(filter)
         return (indep.x1lo + indep.x1hi) / 2.0
 
     def notice(self,
-               x0lo: Optional[float] = None,
-               x0hi: Optional[float] = None,
-               x1lo: Optional[float] = None,
-               x1hi: Optional[float] = None,
+               x0lo: float | None = None,
+               x0hi: float | None = None,
+               x1lo: float | None = None,
+               x1hi: float | None = None,
                ignore: bool = False
                ) -> None:
         Data.notice(self, (None, None, x0lo, x1lo), (x0hi, x1hi, None, None),
                     ignore=ignore, integrated=True)
 
     @property
-    def x0lo(self) -> Optional[np.ndarray]:
+    def x0lo(self) -> np.ndarray | None:
         """
         Property kept for compatibility
         """
         return self._data_space.x0lo
 
     @property
-    def x0hi(self) -> Optional[np.ndarray]:
+    def x0hi(self) -> np.ndarray | None:
         """
         Property kept for compatibility
         """
         return self._data_space.x0hi
 
     @property
-    def x1lo(self) -> Optional[np.ndarray]:
+    def x1lo(self) -> np.ndarray | None:
         """
         Property kept for compatibility
         """
         return self._data_space.x1lo
 
     @property
-    def x1hi(self) -> Optional[np.ndarray]:
+    def x1hi(self) -> np.ndarray | None:
         """
         Property kept for compatibility
         """

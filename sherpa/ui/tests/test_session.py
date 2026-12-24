@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2016, 2017, 2019 - 2024
+#  Copyright (C) 2016-2017, 2019-2025
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -26,6 +26,7 @@ to be kept up to date.
 from io import StringIO
 import logging
 import pickle
+import sys
 from unittest.mock import patch
 
 import numpy as np
@@ -38,6 +39,7 @@ import sherpa.models.basic
 from sherpa import estmethods as est
 from sherpa import optmethods as opt
 from sherpa import stats
+from sherpa.models import Const1D, PowLaw1D
 from sherpa.ui.utils import Session, ModelWrapper
 from sherpa.utils import poisson_noise
 from sherpa.utils.err import ArgumentErr, ArgumentTypeErr, \
@@ -110,19 +112,29 @@ def test_list_ids():
     assert_array_equal(TEST, session.get_data(1).get_dep())
 
 
-# bug #297
+# bug #297 and #2301
 def test_save_restore(tmp_path):
+    """Check we can save and restore a session with data and a model
+
+    In particular, we use a composite model to check for the regression in
+    #2301.
+    """
     outfile = tmp_path / "sherpa.save"
     session = Session()
     session.load_arrays(1, TEST, TEST2)
+    m1 = Const1D(name='myconst') + PowLaw1D()
+    session.set_source(2, m1)
     session.save(str(outfile), clobber=True)
     session.clean()
     assert set() == set(session.list_data_ids())
+    assert set() == set(session.list_model_ids())
 
     session.restore(str(outfile))
     assert {1, } == set(session.list_data_ids())
+    assert {2, } == set(session.list_model_ids())
     assert_array_equal(TEST, session.get_data(1).get_indep()[0])
     assert_array_equal(TEST2, session.get_data(1).get_dep())
+    assert m1.name == session.get_source(2).name
 
 
 def test_save_clobber_check(tmp_path):
@@ -480,6 +492,9 @@ def test_get_stat_default():
                          [("chi2gehrels", stats.Chi2Gehrels),
                           ("Chi2DataVar", stats.Chi2DataVar),
                           ("leastsq", stats.LeastSq),
+                          ("cash", stats.Cash),
+                          ("cstat", stats.CStat),
+                          ("cstatNegativepenalty", stats.CStatNegativePenalty),
                           ("Wstat", stats.WStat)])
 def test_get_stat_named(name, req):
     """get_stat returns requested instance"""
@@ -487,6 +502,22 @@ def test_get_stat_named(name, req):
     s = Session()
     stat = s.get_stat(name)
     assert isinstance(stat, req)
+
+
+@pytest.mark.parametrize("requested,expected",
+                         [("chi2gehrels", "chi2gehrels"),
+                          ("Chi2DataVar", "chi2datavar"),
+                          ("LEASTSQ", "leastsq"),
+                          ("cash", "cash"),
+                          ("cstat", "cstat"),
+                          ("cstatNegativepenalty", "cstatnegativepenalty"),
+                          ("Wstat", "wstat")])
+def test_get_stat_name_response(requested, expected):
+    """get_stat_name returns expected value"""
+
+    s = Session()
+    s.set_stat(requested)
+    assert s.get_stat_name() == expected
 
 
 def test_get_stat_invalid():
@@ -1142,7 +1173,21 @@ def test_modelwrapper_str_with_doc():
 
     s = Session()
     wrap = ModelWrapper(s, ModelWithDoc)
-    assert str(wrap) == "This has a doc string\n\n    This line is not included in the model-wrapped doc string.\n    "
+
+    # Python 3.13 has changed how it handles indentation
+    lwrap = str(wrap).split("\n")
+    assert lwrap[0] == "This has a doc string"
+    assert lwrap[1] == ""
+
+    msg = "This line is not included in the model-wrapped doc string."
+    if sys.version_info >= (3, 13, 0):
+        assert lwrap[2] == msg
+        assert lwrap[3] == ""
+    else:
+        assert lwrap[2] == f"    {msg}"
+        assert lwrap[3] == "    "
+
+    assert len(lwrap) == 4
 
 
 def test_modelwrapper_str_no_doc():
@@ -1408,7 +1453,8 @@ def test_load_filter_simple(idval, tmp_path):
     else:
         s.load_filter(idval, str(infile), ncols=1, ignore=True)
 
-    assert s.get_data().mask == pytest.approx([True, True, False])
+    expected = np.asarray([True, True, False])
+    assert s.get_data().mask == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("idval", [None, 1])

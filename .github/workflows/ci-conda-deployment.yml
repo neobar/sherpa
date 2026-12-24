@@ -1,6 +1,6 @@
 name: Conda Deployments
 
-#Only run when updating main, ciaox, or release/... branches (no PRs).
+#Only run when updating main, ciaox, or release/... branches (no PRs), or on "package test" labels
 #With check-skip job, we skip build on main/ciaox if directly tagged as a release.
 # (To only build releases on the release branch)
 on:
@@ -9,7 +9,9 @@ on:
     - main
     - ciaox
     - 'release/**'
-
+  pull_request:
+    types: [synchronize, labeled]
+    
 #Reduces GH Action duplication:
 # Cancels the previous pipeline for this ref it is still running
 concurrency:
@@ -26,16 +28,20 @@ defaults:
 
 jobs:
   check-skip:
-    name: Skip the Pipeline if tagged and NOT on the release branch
+    name: Skip the Pipeline if tagged and NOT on the release branch, or if there's a label and it isn't "Packaging"
     runs-on: ubuntu-latest
-    if: github.repository == 'sherpa/sherpa'
+    if: |
+      github.repository == 'sherpa/sherpa' &&
+        github.event_name == 'push' ||
+        (github.event_name == 'pull_request' &&
+         contains(github.event.pull_request.labels.*.name, 'Packaging'))
     outputs:
       skip_pipeline: ${{ steps.skip_check.outputs.skip_pipeline }}
 
     steps:
     #Checkout the code with a depth of 0 to grab the tags/branches as well
     - name: Checkout Code
-      uses: actions/checkout@v4.1.1
+      uses: actions/checkout@v6
       with:
         fetch-depth: 0
 
@@ -56,7 +62,7 @@ jobs:
   # based on it being defined in the matrix or not.
   build-linux:
     name: Linux Python ${{ matrix.python-version }}
-    if: ${{ needs.check-skip.outputs.skip_pipeline }} == "false"
+    if: needs.check-skip.outputs.skip_pipeline == 'false'
     needs: ["check-skip"]
     runs-on: ubuntu-latest
     container:
@@ -68,26 +74,23 @@ jobs:
     strategy:
       matrix:
         image: ["redhat/ubi8"]
-        conda-os: ["Linux-x86_64"]
         os-dir: ["linux-64"]
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
 
     steps:
     - name: Install git and diff
       run: yum install -y -q git diffutils
 
     - name: Conda Setup
-      env:
-        CONDA_OS: ${{ matrix.conda-os }}
       run: |
-        curl -L https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-${CONDA_OS}.sh -o conda-installer.sh
+        curl -L https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-$(uname)-$(uname -m).sh -o conda-installer.sh
         bash conda-installer.sh -b -p ${conda_loc}
         source ${conda_loc}/etc/profile.d/conda.sh
-        conda create -yq -n builder conda-build conda-verify
+        conda install -yq conda-build
 
     #Checkout the code with a depth of 0 to grab the tags/branches as well
     - name: Checkout Code
-      uses: actions/checkout@v4.1.1
+      uses: actions/checkout@v6
       with:
         fetch-depth: 0
         path: sherpa
@@ -107,43 +110,63 @@ jobs:
           exit 1
         fi
         source ${conda_loc}/etc/profile.d/conda.sh
-        conda activate builder
         echo "conda build --python ${SHERPA_PYTHON_VERSION} --output-folder ${GITHUB_WORKSPACE}/packages recipes/conda"
         conda build --python ${SHERPA_PYTHON_VERSION} --output-folder ${GITHUB_WORKSPACE}/packages recipes/conda
 
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: ${{ matrix.os-dir }}-${{ matrix.python-version }}
-        path: ${{ github.workspace }}/packages/*/sherpa*bz2
+        path: ${{ github.workspace }}/packages/*/sherpa*conda
         if-no-files-found: error
         retention-days: 3
 
+#Note macos-15-intel is the last version for Intel on macOS
   build-macos:
-    name: MacOS Python ${{ matrix.python-version }}
-    if: github.repository == 'sherpa/sherpa' && ${{ needs.check-skip.outputs.skip_pipeline }} == "false"
+    name: ${{ matrix.name }}
+    if: github.repository == 'sherpa/sherpa' && needs.check-skip.outputs.skip_pipeline == 'false'
     needs: ["check-skip"]
     runs-on: ${{ matrix.os-type }}
     strategy:
       matrix:
-        os-type: ["macos-12"]
-        conda-os: ["MacOSX-x86_64"]
-        os-dir: ["osx-64"]
-        python-version: ["3.10", "3.11", "3.12"]
+        include:
+          - name: MacOS (Intel) Python 3.11
+            os-type: "macos-15-intel"
+            os-dir: "osx-64"
+            python-version: "3.11"
+          - name: MacOS (Intel) Python 3.12
+            os-type: "macos-15-intel"
+            os-dir: "osx-64"
+            python-version: "3.12"
+          - name: MacOS (Intel) Python 3.13
+            os-type: "macos-15-intel"
+            os-dir: "osx-64"
+            python-version: "3.13"
+          - name: MacOS (ARM) Python 3.11
+            os-type: "macos-latest"
+            os-dir: "osx-arm64"
+            python-version: "3.11"
+          - name: MacOS (ARM) Python 3.12
+            os-type: "macos-latest"
+            os-dir: "osx-arm64"
+            python-version: "3.12"
+          - name: MacOS (ARM) Python 3.13
+            os-type: "macos-latest"
+            os-dir: "osx-arm64"
+            python-version: "3.13"
+
     env:
       CONDA_BUILD_SYSROOT: /opt/MacOSX11.0.sdk
 
     steps:
     - name: Conda Setup
-      env:
-        CONDA_OS: ${{ matrix.conda-os }}
       run: |
-        curl -L https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-${CONDA_OS}.sh -o conda-installer.sh
+        curl -L https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-$(uname)-$(uname -m).sh -o conda-installer.sh
         bash conda-installer.sh -b -p ${conda_loc}
         source ${conda_loc}/etc/profile.d/conda.sh
-        conda create -yq -n builder conda-build conda-verify
+        conda install -yq conda-build
 
     - name: macOS 11.0 SDK
-      if: ${{ matrix.conda-os == 'MacOSX-x86_64' }}
+      if: ${{ matrix.os-dir != 'linux-64' }}
       run: |
         #Download the MacOS 11.0 SDK to the CONDA_BUILD_SYSROOT location for the Conda Compilers to work
         mkdir -p /opt
@@ -154,7 +177,7 @@ jobs:
         sudo tar -C /opt -xf MacOSX11.0.sdk.tar.xz
 
     - name: Checkout Code
-      uses: actions/checkout@v4.1.1
+      uses: actions/checkout@v6
       with:
         fetch-depth: 0
         path: sherpa
@@ -174,14 +197,13 @@ jobs:
           exit 1
         fi
         source ${conda_loc}/etc/profile.d/conda.sh
-        conda activate builder
         echo "conda build --python ${SHERPA_PYTHON_VERSION} --output-folder ${GITHUB_WORKSPACE}/packages recipes/conda"
         conda build --python ${SHERPA_PYTHON_VERSION} --output-folder ${GITHUB_WORKSPACE}/packages recipes/conda
 
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: ${{ matrix.os-dir }}-${{ matrix.python-version }}
-        path: ${{ github.workspace }}/packages/*/sherpa*bz2
+        path: ${{ github.workspace }}/packages/*/sherpa*conda
         if-no-files-found: error
         retention-days: 3
 
@@ -200,10 +222,15 @@ jobs:
             os: ubuntu-latest
             conda-os: "Linux-x86_64"
             os-dir: "linux-64"
-          - name: Latest MacOS Pre-Deploy Test
+          - name: Latest MacOS (Intel) Pre-Deploy Test
             os: macos-latest
             conda-os: "MacOSX-x86_64"
             os-dir: "osx-64"
+          - name: Latest MacOS (ARM) Pre-Deploy Test
+            os: macos-latest
+            conda-os: "MacOSX-arm64"
+            os-dir: "osx-arm64"
+
 
     steps:
     #Download all artifacts
@@ -224,8 +251,8 @@ jobs:
         source ${conda_loc}/etc/profile.d/conda.sh
         conda install conda-build
         echo "Packages downloaded here: ${{steps.download.outputs.download-path}}"
-        echo "ls packages/*/sherpa*.bz2"
-        ls packages/*/sherpa*.bz2
+        echo "ls packages/*/sherpa*.conda"
+        ls packages/*/sherpa*.conda
         echo "conda index packages"
         conda index packages
 
@@ -233,22 +260,28 @@ jobs:
       working-directory: ${{ github.workspace }}
       run: |
         source ${conda_loc}/etc/profile.d/conda.sh
-        curl -LO -k https://github.com/sherpa/sherpa-test-data/archive/main.zip 
-        echo "conda create -n test310 --yes -q -c file://$(pwd)/packages python=3.10 astropy sherpa matplotlib"
-        conda create -n test310 --yes -q -c file://$(pwd)/packages python=3.10 astropy sherpa matplotlib
-        conda activate test310
-        pip install main.zip
-        sherpa_smoke -f astropy
-        sherpa_test
-        echo "conda create -n test311 --yes -q -c file://$(pwd)/packages python=3.11 astropy sherpa matplotlib"
-        conda create -n test311 --yes -q -c file://$(pwd)/packages python=3.11 astropy sherpa matplotlib
+        curl -LO -k https://github.com/sherpa/sherpa-test-data/archive/main.zip
+        #
+        echo "conda create -n test311 --yes -q -c file://$(pwd)/packages python=3.11 astropy sherpa=4.* matplotlib"
+        conda create -n test311 --yes -q -c file://$(pwd)/packages python=3.11 astropy sherpa=4.* matplotlib
         conda activate test311
         pip install main.zip
         sherpa_smoke -f astropy
         sherpa_test
-        echo "conda create -n test312 --yes -q -c file://$(pwd)/packages python=3.12 astropy sherpa matplotlib"
-        conda create -n test312 --yes -q -c file://$(pwd)/packages python=3.12 astropy sherpa matplotlib
+        conda deactivate
+        #
+        echo "conda create -n test312 --yes -q -c file://$(pwd)/packages python=3.12 astropy sherpa=4.* matplotlib"
+        conda create -n test312 --yes -q -c file://$(pwd)/packages python=3.12 astropy sherpa=4.* matplotlib
         conda activate test312
         pip install main.zip
         sherpa_smoke -f astropy
         sherpa_test
+        conda deactivate
+        #
+        echo "conda create -n test313 --yes -q -c file://$(pwd)/packages python=3.13 astropy sherpa=4.* matplotlib"
+        conda create -n test313 --yes -q -c file://$(pwd)/packages python=3.13 astropy sherpa=4.* matplotlib
+        conda activate test313
+        pip install main.zip
+        sherpa_smoke -f astropy
+        sherpa_test
+        conda deactivate

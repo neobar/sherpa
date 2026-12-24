@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2017, 2018, 2021, 2023, 2024
+#  Copyright (C) 2017, 2018, 2021, 2023 - 2025
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -88,7 +88,7 @@ def check_pha(pha):
     assert pha.counts.sum() == pytest.approx(58.0)
     assert np.argmax(pha.counts) == 110
 
-    for field in ['staterror', 'syserror', 'bin_lo', 'bin_hi',
+    for field in ['staterror', 'syserror',
                   'grouping', 'quality']:
         assert getattr(pha, field) is None
 
@@ -154,8 +154,7 @@ def check_arf(arf):
     assert arf.specresp.sum() == pytest.approx(178696.1007297188)
     assert np.argmax(arf.specresp) == 309
 
-    for field in ['bin_lo', 'bin_hi', 'exposure']:
-        assert getattr(arf, field) is None
+    assert arf.exposure is None
 
 
 def check_rmf(rmf):
@@ -287,7 +286,7 @@ def validate_replacement_warning(ws, rtype, label):
 
     assert len(ws) == 1
     w = ws[0]
-    assert w.category == UserWarning
+    assert w.category is UserWarning
 
     emsg = f"The minimum ENERG_LO in the {rtype} '{label}' " + \
            f"was 0 and has been replaced by {EMIN}"
@@ -603,7 +602,7 @@ def test_1209_response(mode, make_data_path):
     #
     if "arf" in mode:
         infile = make_data_path(ARFFILE)
-        with warnings.catch_warnings(record=True) as ws:
+        with warnings.catch_warnings(record=True):
             warnings.simplefilter("ignore")
             arf = io.read_arf(infile)
 
@@ -611,7 +610,7 @@ def test_1209_response(mode, make_data_path):
 
     if "rmf" in mode:
         infile = make_data_path(RMFFILE)
-        with warnings.catch_warnings(record=True) as ws:
+        with warnings.catch_warnings(record=True):
             warnings.simplefilter("ignore")
             rmf = io.read_rmf(infile)
 

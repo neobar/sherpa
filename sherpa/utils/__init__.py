@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2007, 2015, 2016, 2018 - 2024
+#  Copyright (C) 2007, 2015, 2016, 2018-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -25,7 +25,7 @@ moved, changed, or removed.
 
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import inspect
 import logging
 import operator
@@ -34,8 +34,7 @@ import pydoc
 import string
 import sys
 from types import FunctionType, MethodType
-from typing import Any, Callable, Generic, Optional, Sequence, \
-    TypeVar
+from typing import Any, Generic, TypeVar, overload
 import warnings
 
 import numpy as np
@@ -58,6 +57,7 @@ from .guess import _guess_ampl_scale, get_midpoint, get_peak, \
 from .parallel import multi as _multi, ncpus as _ncpus, \
     parallel_map, parallel_map_funcs, run_tasks
 from .random import poisson_noise
+from .types import ArrayType
 
 
 warning = logging.getLogger("sherpa").warning
@@ -95,10 +95,13 @@ __all__ = ('NoNewAttributesAfterInit',
 ###############################################################################
 
 
+T = TypeVar("T")
+
+
 # This logic was found in several modules so centralize it. Note that
 # this is not added to __all__.
 #
-def is_subclass(t1, t2):
+def is_subclass(t1, t2) -> bool:
     """Is t2 a subclass of t1 but not the same as t1?"""
     return inspect.isclass(t1) and issubclass(t1, t2) and (t1 is not t2)
 
@@ -216,7 +219,7 @@ def calc_ftest(dof1, stat1, dof2, stat2):
     .. [1] Protassov et al., Statistics, Handle with Care: Detecting
            Multiple Model Components with the Likelihood Ratio Test,
            Astrophysical Journal, vol 571, pages 545-559, 2002,
-           http://adsabs.harvard.edu/abs/2002ApJ...571..545P
+           https://adsabs.harvard.edu/abs/2002ApJ...571..545P
 
     Examples
     --------
@@ -287,7 +290,7 @@ def calc_mlr(delta_dof, delta_stat):
     .. [1] Protassov et al., Statistics, Handle with Care: Detecting
            Multiple Model Components with the Likelihood Ratio Test,
            Astrophysical Journal, vol 571, pages 545-559, 2002,
-           http://adsabs.harvard.edu/abs/2002ApJ...571..545P
+           https://adsabs.harvard.edu/abs/2002ApJ...571..545P
 
     Examples
     --------
@@ -817,7 +820,7 @@ def neville(xout, xin, yin):
     References
     ----------
 
-    .. [1] http://en.wikipedia.org/wiki/Neville%27s_algorithm
+    .. [1] https://en.wikipedia.org/wiki/Neville%27s_algorithm
 
     Examples
     --------
@@ -968,11 +971,11 @@ def pad_bounding_box(kernel, mask):
 eps = np.finfo(np.float32).eps
 
 
-def filter_bins(mins: Sequence[Optional[float]],
-                maxes: Sequence[Optional[float]],
+def filter_bins(mins: Sequence[float | None],
+                maxes: Sequence[float | None],
                 axislist: Sequence[Sequence[float]],
                 integrated: bool = False
-                ) -> Optional[np.ndarray]:
+                ) -> np.ndarray | None:
     """What mask represents the given set of filters?
 
     The ranges are treated as inclusive at both ends if integrated is
@@ -981,9 +984,9 @@ def filter_bins(mins: Sequence[Optional[float]],
 
     Parameters
     ----------
-    mins : sequence of values
+    mins : sequence
        The minimum value of the valid range (elements may be None).
-    maxes : sequence of values
+    maxes : sequence
        The maximum value of the valid range (elements may be None).
     axislist: sequence of arrays
        The axis to apply the range to. There must be the same
@@ -1071,20 +1074,25 @@ def filter_bins(mins: Sequence[Optional[float]],
     return mask
 
 
-def bool_cast(val):
-    """Convert a string to a boolean.
+# Sherpa has used bool_cast to deal with boolean conversion, and this
+# was to handle users of "old" Sherpa, and users of the S-Lang version
+# of Sherpa.
+#
+def bool_cast(val: Any) -> bool:
+    """Convert a scalar value to a boolean.
+
+    .. versionchanged:: 4.18.1
+       The input value must be a scalar. The support for converting an
+       array of values has been removed.
 
     Parameters
     ----------
-    val : bool, str or sequence
+    val : bool, str
        The input value to decode.
 
     Returns
     -------
-    flag : bool or ndarray
-       True or False if val is considered to be a true or false term.
-       If val is a sequence then the return value is an ndarray of
-       the same size.
+    flag : bool
 
     Notes
     -----
@@ -1097,10 +1105,7 @@ def bool_cast(val):
 
     """
 
-    if type(val) in (tuple, list, np.ndarray):
-        return np.asarray([bool_cast(item) for item in val], bool)
-
-    if type(val) == str:
+    if isinstance(val, str):
         # since built in bool() only returns false for empty strings
         vlo = val.lower()
         if vlo in ('false', 'off', 'no', '0', 'f', 'n'):
@@ -1111,18 +1116,29 @@ def bool_cast(val):
 
         raise TypeError(f"unknown boolean value: '{val}'")
 
+    # As bool([1, 2, 3]) is True (False if empty) protect against
+    # accidentally converting some form of a sequence.
+    #
+    if isinstance(val, Iterable):
+        raise TypeError(f"unknown boolean value: '{val}'")
+
     # use built in bool cast
     return bool(val)
 
 
-# Telling the type system that the signature of meth is "the same" as
-# the signature of the return value probably needs Python 3.10 for
-# ParamSpec and then maybe Python 3.12 for the generic support.
+# This could take and return "Callable[P, T]" where P is
+# ParamSpec("P"), but
 #
-def export_method(meth: Callable,
-                  name: Optional[str] = None,
-                  modname: Optional[str] = None
-                  ) -> Callable:
+# - the typing is probably not-quite correct here, as some calling
+#   conventions are not (yet?) supported, such as keyword-only,
+#
+# - and this method removes the self argument, and it is not clear
+#   how to handle this.
+#
+def export_method(meth: Callable[..., T],
+                  name: str | None = None,
+                  modname: str | None = None
+                  ) -> Callable[..., T]:
     """
     Given a bound instance method, return a simple function that wraps
     it.  The only difference between the interface of the original
@@ -1224,7 +1240,9 @@ def export_method(meth: Callable,
     return new_meth
 
 
-def get_keyword_names(func, skip=0):
+def get_keyword_names(func: Callable,
+                      skip: int = 0
+                      ) -> list[str]:
     """Return the names of the keyword arguments.
 
     Parameters
@@ -1257,7 +1275,9 @@ def get_keyword_names(func, skip=0):
     return kwargs[skip:]
 
 
-def get_keyword_defaults(func, skip=0):
+def get_keyword_defaults(func: Callable,
+                         skip: int = 0
+                         ) -> dict[str, Any]:
     """Return the keyword arguments and their default values.
 
     Note that a similar function `sherpa.plot.backend_utils.get_keyword_defaults`
@@ -1279,8 +1299,8 @@ def get_keyword_defaults(func, skip=0):
 
     See Also
     --------
-    get_keyword_names, get_num_args,
-    `sherpa.plot.backend_utils.get_keyword_defaults`
+    get_keyword_names, get_num_args
+    sherpa.plot.backend_utils.get_keyword_defaults
 
     """
 
@@ -1296,7 +1316,7 @@ def get_keyword_defaults(func, skip=0):
     return dict(kwargs[skip:])
 
 
-def get_num_args(func):
+def get_num_args(func: Callable) -> tuple[int, int, int]:
     """Return the number of arguments for a function.
 
     Parameters
@@ -1334,7 +1354,10 @@ def get_num_args(func):
     return (npos + nkw, npos, nkw)
 
 
-def print_fields(names, vals, converters=None):
+def print_fields(names: Sequence[str],
+                 vals: Mapping[str, Any],
+                 converters: Mapping[type, str] | None = None
+                 ) -> str:
     """
 
     Given a list of strings names and mapping vals, where names is a
@@ -1392,6 +1415,87 @@ def print_fields(names, vals, converters=None):
             v = str(v)
         lines.append(fmt % (n, v))
     return '\n'.join(lines)
+
+
+@overload
+def arr2str(x: None) -> None:
+    ...
+
+@overload
+def arr2str(x: ArrayType) -> str:
+    ...
+
+def arr2str(x: ArrayType | None) -> str | None:
+    """Convert an array to a string for __str__ calls
+
+    Parameters
+    ----------
+    x : sequence or None
+
+    Returns
+    -------
+    arrstr : str
+
+    """
+
+    if x is None:
+        return x
+
+    return np.array2string(np.asarray(x), separator=',',
+                           precision=4, suppress_small=False)
+
+
+# This is similar to print_fields, but used for plot and image
+# objects.
+#
+def display_fields(obj,  # hard to provide an accurate type
+                   fields: Sequence[str]) -> str:
+    """Create the __str__ output for the object.
+
+    Parameters
+    ----------
+    obj
+       The object to convert to a string. It is expected to be
+       derived from one of the plot classes.
+    fields
+       The fields to diplay. A field name ending in ! means display
+       directly, otherwise the value is passed through arr2str.
+
+    Returns
+    -------
+    strval
+       The string representation (one field per line)
+
+    Notes
+    -----
+
+    The default length for the labels is 6 but we check the labels so
+    that a larger value is used if need be (except for any xxx_prefs
+    label, just to better match the original output). This is wasted
+    logic, in that it could be calculated at object creation, but it
+    is not that much work to do here.
+
+    """
+
+    out = []
+    size = 6
+    for lbl in fields:
+        if lbl.endswith('!'):
+            lbl = lbl[:-1]
+            scalar = True
+        else:
+            scalar = False
+
+        val = getattr(obj, lbl)
+        if not scalar:
+            val = arr2str(val)
+
+        out.append((lbl, val))
+        if not lbl.endswith("_prefs"):
+            size = max(size, len(lbl))
+
+    fmt = f"{{:{size}s}} = {{}}"
+    return "\n".join(fmt.format(*vals) for vals in out)
 
 
 def create_expr(vals, mask=None, format='%s', delim='-'):
@@ -1617,7 +1721,7 @@ def create_expr_integrated(lovals, hivals, mask=None,
     return out
 
 
-def parse_expr(expr):
+def parse_expr(expr: str) -> list[tuple[float | None, float | None]]:
     """Convert a filter expression into its parts.
 
     This is intended for parsing a notice or ignore expression
@@ -1718,7 +1822,25 @@ def parse_expr(expr):
     return res
 
 
-def calc_total_error(staterror=None, syserror=None):
+@overload
+def calc_total_error(staterror: None = None, syserror: None = None) -> None:
+    ...
+
+@overload
+def calc_total_error(staterror: ArrayType, syserror: None = None) -> np.ndarray:
+    ...
+
+@overload
+def calc_total_error(staterror: None, syserror: ArrayType) -> np.ndarray:
+    ...
+
+@overload
+def calc_total_error(staterror: ArrayType, syserror: ArrayType) -> np.ndarray:
+    ...
+
+def calc_total_error(staterror: ArrayType | None = None,
+                     syserror: ArrayType | None = None
+                     ) -> np.ndarray | None:
     """Add statistical and systematic errors in quadrature.
 
     Parameters
@@ -1736,15 +1858,17 @@ def calc_total_error(staterror=None, syserror=None):
 
     """
 
-    if (staterror is None) and (syserror is None):
-        error = None
-    elif (staterror is not None) and (syserror is None):
-        error = staterror
-    elif (staterror is None) and (syserror is not None):
-        error = syserror
-    else:
-        error = np.sqrt(staterror * staterror + syserror * syserror)
-    return error
+    if staterror is not None:
+        s1 = np.asarray(staterror)
+        if syserror is None:
+            return s1
+
+        return np.sqrt(s1**2 + np.asarray(syserror)**2)
+
+    if syserror is not None:
+        return np.asarray(syserror)
+
+    return None
 
 
 def quantile(sorted_array, f):
@@ -1753,7 +1877,9 @@ def quantile(sorted_array, f):
 
     Based on the description of the GSL routine
     gsl_stats_quantile_from_sorted_data - e.g.
-    http://www.gnu.org/software/gsl/manual/html_node/Median-and-Percentiles.html
+    https://www.gnu.org/software/gsl/doc/html/statistics.html#median-and-percentiles
+
+
     but all errors are my own.
 
     sorted_array is assumed to be 1D and sorted.
@@ -2076,10 +2202,9 @@ def histogram2d(x, y, x_grid, y_grid):
     data space. In this case the X grid is [1, 2, ..., 5]
     and the Y grid is [1, 2, .., 10].
 
-    >>> dataspace2d([5, 10])
-    >>> (xgrid, ygrid) = get_axes()
-    >>> n = histogram2d(xvals, yvals, xgrid, ygrid)
-    >>> set_dep(n)
+    >>> from sherpa.utils import dataspace2d, histogram2d
+    >>> d2 = dataspace2d([5, 10])
+    >>> hist = histogram2d([1.2, 1.3, 3.4], [2.2, 1.1, 5.5], d2[0], d2[1])
 
     """
     x_grid = np.asarray(x_grid).copy()
@@ -2188,7 +2313,8 @@ def nearest_interp(xout, xin, yin):
     return np.where((np.abs(xout - x0) < np.abs(xout - x1)), y0, y1)
 
 
-def interpolate(xout, xin, yin, function=linear_interp):
+def interpolate(xout: np.ndarray, xin: np.ndarray, yin: np.ndarray,
+                function: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray] = linear_interp):
     """One-dimensional interpolation.
 
     Parameters
@@ -2238,7 +2364,122 @@ def interpolate(xout, xin, yin, function=linear_interp):
     return function(xout, xin, yin)
 
 
-def is_binary_file(filename):
+def integrate_tabulated_function(x0: np.ndarray, x1: np.ndarray,
+                                 x_points: np.ndarray, y_points: np.ndarray,
+                                 *args, **kwargs):
+    '''Integrate y_points between x0 and x1
+
+    This function is meant to be used for models that linearly interpolate
+    between given points (x_points, y_points) and need to be integrated
+    between arbitrary limits (x0, x1) which my or may not coincide with the
+    given points. Numerical methods of integration do no always perform well
+    with non-differentiable functions such as linear interpolation which could
+    have a non-differentiable point at every x_point.
+
+    Parameters
+    ----------
+    x0, x1: array-like
+        The lower and upper bounds of the integration. Must have the same length.
+    x_points, y_points: array-like
+        The points defining the function to integrate.
+    args, kwargs
+        Unused, but needed to conform to the interface of other integrate functions.
+
+    Returns
+    -------
+    result: ndarray
+        The integral of y_points between x0 and x1.
+    '''
+    if np.any(x1 < x0):
+        raise ValueError("x1 must be greater than or equal to x0")
+
+    # Add the integration limits to the points, if they are not already present
+    x = np.concatenate([x_points, x0, x1])
+    y = np.concatenate([y_points,
+                        linear_interp(x0, x_points, y_points),
+                        linear_interp(x1, x_points, y_points)])
+    # some x values might be repeated because they appear in both x0 and x1
+    # or they are also one of the original x_points.
+    # Simplify the implementation by sorting and removing duplicate points
+    sortidx = np.argsort(x)
+    x = x[sortidx]
+    y = y[sortidx]
+    x, ind = np.unique(x, return_index=True)
+    y = y[ind]
+
+    area = np.diff(x) * (y[:-1] + y[1:]) / 2
+
+    result = np.zeros(x0.shape, dtype=np.float64)
+
+    for i in range(len(x0)):
+        ind0 = np.nonzero(x == x0[i])[0][0]
+        ind1 = np.nonzero(x == x1[i])[0][0]
+        result[i] = area[ind0:ind1].sum()
+
+    return result
+
+
+def integrate(x0: np.ndarray, x1: np.ndarray, xin: np.ndarray, yin: np.ndarray,
+              interpolate_func: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray] = linear_interp,
+              integrate_func: Callable[[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Callable, dict | None], np.ndarray] = integrate_tabulated_function,
+              **kwargs):
+    """One-dimensional integration.
+
+    This function performs one-dimensional integration of the
+    given data points (xin, yin) over the specified range
+    [x0, x1].
+
+    Parameters
+    ----------
+    x0, x1 : array_like
+       Bin boundaries where to integrate the interpolated function.
+    xin : array_like
+       The x values of the data to interpolate. This must be
+       sorted so that it is monotonically increasing.
+    yin : array_like
+       The y values of the data to interpolate (must be the same
+       size as ``xin``).
+    interpolate_func : func, optional
+       The function to perform the interpolation. It accepts
+       the arguments (xout, xin, yin) and returns the interpolated
+       values. The default is to use linear interpolation.
+    integrate_func : func, optional
+         The function to perform the integration. It accepts
+         the arguments (x0, x1, xin, yin, interpolate_func, **kwargs) and
+         returns the integrated values.
+
+    Returns
+    -------
+    yout : array_like
+       The integrated values.
+
+    See Also
+    --------
+    linear_interp, nearest_interp, integrate_tabulated_function, neville
+
+    Examples
+    --------
+
+    Define a function by giving a few tabulated points and then integrate
+    bins defined by x0 and x1:
+
+    >>> import numpy as np
+    >>> x = np.asarray([1.2, 3.4, 4.5, 5.2])
+    >>> y = np.asarray([12.2, 14.4, 16.8, 15.5])
+    >>> x0= np.array([2.0, 4.0])
+    >>> x1= np.array([3.0, 5.0])
+    >>> yout = integrate(x0, x1, x, y)
+    """
+
+    if not callable(integrate_func):
+        raise TypeError(f"input function '{repr(integrate_func)}' is not callable")
+
+    return integrate_func(x0, x1, xin, yin,
+                          interpolate_func=interpolate_func,
+                          **kwargs)
+
+
+def is_binary_file(filename: str) -> bool:
     """Estimate if a file is a binary file.
 
     Parameters
@@ -2298,7 +2539,7 @@ def neville2d(xinterp, yinterp, x, y, fval):
     References
     ----------
 
-    .. [1] http://en.wikipedia.org/wiki/Neville%27s_algorithm
+    .. [1] https://en.wikipedia.org/wiki/Neville%27s_algorithm
 
     """
 
@@ -2566,25 +2807,6 @@ def symmetric_to_low_triangle(matrix, num):
     return low_triangle
 
 
-############################### Root of all evil ##############################
-
-
-def printf(format, *args):
-    """Format args with the first argument as format string, and write.
-    Return the last arg, or format itself if there are no args."""
-    sys.stdout.write(str(format) % args)
-    # WARNING: where is if_ meant to be defined?
-    return if_(args, args[-1], format)
-
-
-# With ParamSpec, added in Python 3.10, we might be able to annotate
-# this so that we can match the arguments that `func` uses are the
-# same as are sent to the __call__ method, although it might be easier
-# to do after the generics changes added in Python 3.12.
-#
-T = TypeVar("T")
-
-
 class FuncCounter(Generic[T]):
     """Store the number of times the function is called.
 
@@ -2617,6 +2839,8 @@ def func_counter(func):
     warnings.warn("func_counter is deprecated in 4.17.0: use FuncCounter instead",
                   FutureWarning)
 
+    nfev = [0]
+
     def func_counter_wrapper(x, *args):
         nfev[0] += 1
         return func(x, *args)
@@ -2624,41 +2848,7 @@ def func_counter(func):
     return nfev, func_counter_wrapper
 
 
-def is_in(arg, seq):
-    """DEPRECATED.
-
-    .. deprecated:: 4.17.0
-       Use the Python `in` operator instead.
-
-    """
-    # This is FutureWarning rather than DeprecationWarning to make
-    # sure users see the message.
-    #
-    warnings.warn("is_in is deprecated in 4.17.0: use Python's in instead",
-                  FutureWarning)
-    for x in seq:
-        if arg == x:
-            return True
-
-    return False
-
-
-def is_iterable(arg):
-    return isinstance(arg, (list, tuple, np.ndarray)) or np.iterable(arg)
-
-
-# Can this return TypeGuard[Sequence]?
-def is_iterable_not_str(arg: Any) -> bool:
-    """It is iterable but not a string."""
-
-    return not isinstance(arg, str) and isinstance(arg, Iterable)
-
-
-def is_sequence(start, mid, end):
-    return start < mid < end
-
-
-def Knuth_close(x, y, tol, myop=operator.__or__):
+def Knuth_close(x, y, tol, myop=operator.__or__) -> bool:
     """Check whether two floating-point numbers are close together.
 
     See Also
@@ -2691,7 +2881,7 @@ def Knuth_close(x, y, tol, myop=operator.__or__):
     References
     ----------
 
-    .. [1] http://www.boost.org/doc/libs/1_35_0/libs/test/doc/components/test_tools/floating_point_comparison.html#Introduction
+    .. [1] https://www.boost.org/doc/libs/1_35_0/libs/test/doc/components/test_tools/floating_point_comparison.html#Introduction
 
 
     """
@@ -2718,10 +2908,10 @@ def safe_div(num, denom):
     return num / denom
 
 
-def Knuth_boost_close(x, y, tol, myop=operator.__or__):
+def Knuth_boost_close(x, y, tol, myop=operator.__or__) -> bool:
     """ The following text was taken verbatim from:
 
-    http://www.boost.org/doc/libs/1_35_0/libs/test/doc/components/test_tools/floating_point_comparison.html#Introduction
+    https://www.boost.org/doc/libs/1_35_0/libs/test/doc/components/test_tools/floating_point_comparison.html#Introduction
 
     In most cases it is unreasonable to use an operator==(...)
     for a floating-point values equality check. The simple solution
@@ -3273,7 +3463,7 @@ def new_muller(fcn, xa, xb, fa=None, fb=None, args=(), maxfev=32, tol=1.e-6):
 #  * (the "License"); you may not use this file except in compliance with
 #  * the License.  You may obtain a copy of the License at
 #  *
-#  *      http://www.apache.org/licenses/LICENSE-2.0
+#  *      https://www.apache.org/licenses/LICENSE-2.0
 #  *
 #  * Unless required by applicable law or agreed to in writing, software
 #  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -3366,7 +3556,7 @@ def apache_muller(fcn, xa, xb, fa=None, fb=None, args=(), maxfev=32,
             else:
                 xminus = 1.0e128
 
-            if is_sequence(xa, xplus, xb):
+            if xa < xplus < xb:
                 x = xplus
             else:
                 x = xminus
@@ -3379,7 +3569,7 @@ def apache_muller(fcn, xa, xb, fa=None, fb=None, args=(), maxfev=32,
             # print
 
             # sanity check
-            if not is_sequence(xa, x, xb):
+            if not (xa < x < xb):
                 x = (xa + xb) / 2.0
 
             y = myfcn(x, *args)
@@ -3619,24 +3809,9 @@ def zeroin(fcn, xa, xb, fa=None, fb=None, args=(), maxfev=32, tol=1.0e-2):
         return [[xb, fb], [[xa, fa], [xc, fc]], myfcn.nfev]
 
 
-def public(f):
-    """Use a decorator to avoid retyping function/class names.
-
-    * Based on an idea by Duncan Booth:
-    http://groups.google.com/group/comp.lang.python/msg/11cbb03e09611b8a
-    * Improved via a suggestion by Dave Angel:
-    http://groups.google.com/group/comp.lang.python/msg/3d400fb22d8a42e1
-
-    See also https://bugs.python.org/issue26632
-
-    """
-    _all = sys.modules[f.__module__].__dict__.setdefault('__all__', [])
-    if f.__name__ not in _all:  # Prevent duplicates if run from an IDE.
-        _all.append(f.__name__)
-    return f
-
-
-def send_to_pager(txt: str, filename=None, clobber: bool = False) -> None:
+def send_to_pager(txt: str,
+                  filename=None,
+                  clobber: bool = False) -> None:
     """Write out the given string, using pagination if supported.
 
     This used to call out to using less/more but now is handled
@@ -3666,8 +3841,7 @@ def send_to_pager(txt: str, filename=None, clobber: bool = False) -> None:
         return
 
     # Assume a filename
-    clobber = bool_cast(clobber)
-    if os.path.isfile(filename) and not clobber:
+    if os.path.isfile(filename) and not bool_cast(clobber):
         raise IOErr('filefound', filename)
 
     with open(filename, 'w', encoding="UTF-8") as fh:

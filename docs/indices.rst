@@ -51,7 +51,8 @@ Glossary
        gridded data sets (2D and 3D). Is is used by Sherpa to display
        image data, and is available from https://ds9.si.edu/. It uses
        the :term:`XPA` messaging system to communicate with external
-       processes.
+       processes. The minimum suggested version of DS9 for use in
+       Sherpa is 8.7.
 
    FITS
        The `Flexible Image Transport System
@@ -85,6 +86,11 @@ Glossary
        that define the data formats and standards used by high-energy
        Astrophysics missions.
 
+   optimagic
+       A Python package for numerical optimization, providing a unified
+       interface to optimizers from :term:`SciPy`, NIOpt, and many other
+       Python packages: https://optimagic.readthedocs.io/en/latest/
+
    PHA
        The standard file format used to store astronomical X-ray
        spectral data. The format is defined as part of the
@@ -114,6 +120,10 @@ Glossary
        represent RMFs is defined in the
        :term:`OGIP` Calibration Memo
        `CAL/GEN/02-002 <https://heasarc.gsfc.nasa.gov/docs/heasarc/caldb/docs/memos/cal_gen_92_002/cal_gen_92_002.html>`_.
+
+   SciPy
+       Priovides fundamental algorithms for scientific computing
+       in Python: https://scipy.org/.
 
    WCS
        The phrase World Coordinate System for an Astronomical data set
@@ -148,5 +158,5 @@ Glossary
        `models from XSPEC
        <https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSappendixExternal.html>`_.
 
-       Sherpa can be built to use XSPEC versions 12.14.0, 12.13.1,
-       12.13.0, 12.12.1, and 12.12.0.
+       Sherpa can be built to use XSPEC versions 13.0.1, 13.0.0,
+       12.15.1, 12.15.0, 12.14.1, 12.14.0, 12.13.1, and 12.13.0.

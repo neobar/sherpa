@@ -3,20 +3,26 @@ name: sherpa
 channels:
   - conda-forge
   - astropy
+  - nodefaults
 
 dependencies:
+  - gxx
   - bison
-  - python=3.10
+  - pkg-config
+  - python=3.13
   - numpy
+  - fftw
   - pandoc
   - matplotlib
   - astropy
   - pip
   - graphviz
-  - sphinx>=5.0,<8.0
+  - sphinx>=5.0
   - pip:
     - ipykernel
     - nbsphinx
     - sphinx-astropy
     - sphinx_rtd_theme>=3.0.0
     - bokeh
+    - arviz>=1.0.0
+    - optimagic

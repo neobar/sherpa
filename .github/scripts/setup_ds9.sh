@@ -1,8 +1,10 @@
 #!/usr/bin/env bash -e
 
-ds9_base_url=https://ds9.si.edu/download/
+# The download/ version is the "latest" release whereas archive/ includes
+# older releases.
+# ds9_base_url=https://ds9.si.edu/download
+ds9_base_url=https://ds9.si.edu/archive
 
-# variable $CONDA_PREFIX should be defined by conda by using conda activate (in setup_conda.sh)
 if [[ "x${CONDA_PREFIX}" == "x" ]];
 then
     echo "Error: CONDA_PREFIX not set. This should be set for active Conda environments."
@@ -10,7 +12,12 @@ then
 fi
 
 if [ "`uname -s`" == "Darwin" ] ; then
-    ds9_os=darwinbigsurx86
+    if [ "`uname -m`" != "arm64" ] ; then
+	echo "* DS9 testing not supported on `uname -s` : `uname -m`"
+	exit 0
+    fi
+    ds9_os=darwinsonoma
+    ds9_platform=arm64
 else
     echo "* installing dev environment"
 
@@ -19,10 +26,14 @@ else
     sudo apt-get install -qq libx11-dev libsm-dev libxrender-dev
 
     # set os-specific variables
-    ds9_os=ubuntu20
+    ds9_os=ubuntu25
+    ds9_platform=x86
 fi
 
 echo "* ds9_os=$ds9_os"
+echo "* ds9_platform=$ds9_platform"
+
+ds9_label=${ds9_os}${ds9_platform}
 
 download () {
   echo "* downloading $1"
@@ -33,14 +44,14 @@ download () {
 }
 
 # Tarballs to fetch
-ds9_tar=ds9.${ds9_os}.8.5.tar.gz
-xpa_tar=xpa.${ds9_os}.2.1.20.tar.gz
+ds9_tar=ds9.${ds9_label}.8.7.tar.gz
+xpa_tar=xpa.${ds9_label}.2.1.20.tar.gz
 
 # Fetch them
-download $ds9_base_url/$ds9_os/$ds9_tar
-download $ds9_base_url/$ds9_os/$xpa_tar
+download $ds9_base_url/$ds9_label/$ds9_tar
+download $ds9_base_url/$ds9_label/$xpa_tar
 
-# untar them
+# untar them; assume $CONDA_PREFIX/bin is in the path
 echo "* unpacking ds9/XPA"
 start_dir=$(pwd)
 cd ${CONDA_PREFIX}/bin

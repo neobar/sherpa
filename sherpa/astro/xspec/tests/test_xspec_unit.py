@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2016 - 2021, 2023, 2024
+#  Copyright (C) 2016-2021, 2023-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -24,15 +24,32 @@
 import copy
 import logging
 import os
+from pathlib import Path
 import re
 
 import pytest
 
 import numpy as np
 
+from sherpa.astro.utils.xspec import get_version
 from sherpa.models.basic import Const1D
-from sherpa.utils.testing import requires_data, requires_fits, requires_xspec
+from sherpa.models.parameter import Parameter
 from sherpa.utils.err import ArgumentErr, ParameterErr
+from sherpa.utils.testing import requires_data, requires_fits
+
+# All these tests requre XSPEC so do the check once rather than
+# requiring each test to be labelled with @requires_xspec. Do not use
+# the pytest.importorskip routine as it changed behaviour during the
+# pytest 8.2 to 9.1 period relating to how import errors are handled.
+#
+try:
+    from sherpa.astro import xspec
+except ImportError:
+    pytest.skip("could not import 'sherpa.astro.xspec'",
+                allow_module_level=True)
+
+
+xspec_version = get_version(xspec.get_xsversion())
 
 
 # It is hard to test many of the state routines, since it requires
@@ -74,7 +91,6 @@ DEFAULT_COSMO = (70.0, 0.0, 0.73)
 # will not be used by an actual model so we can set it.
 #
 DEFAULT_XSET_NAME = 'SHERPA-TEST-DUMMY-NAME'
-DEFAULT_XSET_VALUE = ''
 
 # The number of elements in the abundance table
 ELEMENT_NAMES = ['H', 'He', 'Li', 'Be', 'B', 'C', 'N', 'O', 'F', 'Ne',
@@ -84,7 +100,6 @@ ELEMENT_NAMES = ['H', 'He', 'Li', 'Be', 'B', 'C', 'N', 'O', 'F', 'Ne',
 NELEM = len(ELEMENT_NAMES)
 
 
-@requires_xspec
 def test_chatter_default():
     """Check the expected default setting for chatter.
 
@@ -93,20 +108,15 @@ def test_chatter_default():
 
     """
 
-    from sherpa.astro import xspec
-
     oval = xspec.get_xschatter()
     assert oval == DEFAULT_CHATTER
 
 
-@requires_xspec
 def test_version():
     """Can we get at the XSPEC version?
 
     There is limited testing of the return value.
     """
-
-    from sherpa.astro import xspec
 
     v = xspec.get_xsversion()
     assert isinstance(v, (str, ))
@@ -116,11 +126,8 @@ def test_version():
     # now.
 
 
-@requires_xspec
 def test_expected_elements():
     """If this fails then something is wrong!"""
-
-    from sherpa.astro import xspec
 
     # At the moment this just checks I can repeat the information in
     # two places, but the aim is to change the interface to access
@@ -132,27 +139,21 @@ def test_expected_elements():
         assert xselems[elem] == idx
 
 
-@requires_xspec
 def test_abund_angr_doc():
     """Check the doc string for angr.
 
     This is assumed to be constant.
     """
 
-    from sherpa.astro import xspec
-
     doc = xspec.get_xsabund_doc("angr")
     assert doc == "Anders E. & Grevesse N. Geochimica et Cosmochimica Acta 53, 197 (1989)"
 
 
-@requires_xspec
 def test_abund_selected_doc():
     """Check the doc string for the selected table.
 
     This is assumed to be constant.
     """
-
-    from sherpa.astro import xspec
 
     oval = xspec.get_xsabund()
     try:
@@ -165,7 +166,6 @@ def test_abund_selected_doc():
     assert doc == "Lodders, K. ApJ 591, 1220 (2003)"
 
 
-@requires_xspec
 def test_abund_default():
     """Check the expected default setting for the abundance.
 
@@ -173,13 +173,18 @@ def test_abund_default():
     tests of XSPEC are made (i.e. any XSPEC code is called).
     """
 
-    from sherpa.astro import xspec
-
     oval = xspec.get_xsabund()
     assert oval in DEFAULT_ABUND
 
 
-@requires_xspec
+def test_get_xsabundances_path():
+    """Minimal test of get_xsabundances_path"""
+
+    # We assume the file must exist if we have got this far
+    path = xspec.get_xsabundances_path()
+    assert path.is_file()
+
+
 def test_xset_default():
     """Check the expected default setting for the xset setting.
 
@@ -192,18 +197,14 @@ def test_xset_default():
     by the model code).
     """
 
-    from sherpa.astro import xspec
-
     # The test is case insensitive, but this test doesn't really
-    # test this out (since it is expected to return '' whatever
-    # the input name is).
+    # test this out.
     #
     name = DEFAULT_XSET_NAME.lower()
-    oval = xspec.get_xsxset(name)
-    assert oval == DEFAULT_XSET_VALUE
+    with pytest.raises(KeyError):
+        xspec.get_xsxset(name)
 
 
-@requires_xspec
 def test_xsect_default():
     """Check the expected default setting for the xsect setting.
 
@@ -211,13 +212,10 @@ def test_xsect_default():
     tests of XSPEC are made (i.e. any XSPEC code is called).
     """
 
-    from sherpa.astro import xspec
-
     oval = xspec.get_xsxsect()
     assert oval in DEFAULT_XSECT
 
 
-@requires_xspec
 def test_manager_path_default():
     """Check the expected default setting for the manager path.
 
@@ -225,21 +223,23 @@ def test_manager_path_default():
     tests of XSPEC are made (i.e. any XSPEC code is called).
     """
 
-    # Is this always going to be correct?
-    default_path = os.path.join(os.environ['HEADAS'],
-                                '../spectral/manager')
-
-    from sherpa.astro import xspec
-
-    oval = xspec.get_xspath_manager()
+    oval = Path(xspec.get_xspath_manager()).resolve()
+    got = str(oval)
 
     # Normalize the paths to remove double / - e.g. if HEADAS is
     # set to /a/b/c/ rather than /a/b/c.
     #
-    assert os.path.normpath(oval) == os.path.normpath(default_path)
+    # The expected path depends on how XSPEC has been installed,
+    # since the CIAO-related environments do things a little
+    # differently to HEASARC ones, for historical reasons.
+    #
+    headas = Path(os.environ['HEADAS'])
+    heasarc_path = (headas / 'spectral/manager').resolve()
+    ciao_path = (headas / '../spectral/manager').resolve()
+
+    assert got in [str(heasarc_path), str(ciao_path)]
 
 
-@requires_xspec
 def test_model_path_default():
     """Check the expected default setting for the model data path.
 
@@ -247,33 +247,37 @@ def test_model_path_default():
     tests of XSPEC are made (i.e. any XSPEC code is called).
     """
 
-    from sherpa.astro import xspec
-
-    # Is this always going to be correct?
-    #
-    try:
-        default_path = os.environ['XSPEC_MDATA_DIR']
-    except KeyError:
-        default_path = os.path.join(os.environ['HEADAS'],
-                                    '../spectral/modelData/')
-
-    oval = xspec.get_xspath_model()
-
     # Normalize the paths to remove double / - e.g. if HEADAS is
     # set to /a/b/c/ rather than /a/b/c.
     #
-    assert os.path.normpath(oval) == os.path.normpath(default_path)
+    oval = Path(xspec.get_xspath_model()).resolve()
+    got = str(oval)
+
+    # What is the best way to check the expected value?
+    #
+    # The expected path depends on how XSPEC has been installed,
+    # since the CIAO-related environments do things a little
+    # differently to HEASARC ones, for historical reasons.
+    #
+    key = 'XSPEC_MDATA_DIR'
+    if key in os.environ:
+        default_path = Path(os.environ[key]).resolve()
+        assert got == str(default_path)
+        return
+
+    headas = Path(os.environ['HEADAS'])
+    heasarc_path = (headas / 'spectral/modelData').resolve()
+    ciao_path = (headas / '../spectral/modelData').resolve()
+
+    assert got in [str(heasarc_path), str(ciao_path)]
 
 
-@requires_xspec
 def test_cosmo_default():
     """Check the expected default setting for the cosmology settings.
 
     Ideally this test would be run before any other
     tests of XSPEC are made (i.e. any XSPEC code is called).
     """
-
-    from sherpa.astro import xspec
 
     oval = xspec.get_xscosmo()
 
@@ -304,12 +308,9 @@ def check_abundances(h, he, si, ar, k, fe):
     assert fe == pytest.approx(2.69e-05)
 
 
-@requires_xspec
 def test_abund_element():
     """Can we access the elemental settings?
     """
-
-    from sherpa.astro import xspec
 
     oval = xspec.get_xsabund()
     try:
@@ -327,11 +328,8 @@ def test_abund_element():
     check_abundances(h, he, si, ar, k, fe)
 
 
-@requires_xspec
 def test_abund_get_invalid_element(caplog):
     """Check what happens if sent the wrong element name"""
-
-    from sherpa.astro import xspec
 
     # TODO: TypeError is not the best error type here.
     with pytest.raises(TypeError,
@@ -341,14 +339,41 @@ def test_abund_get_invalid_element(caplog):
     assert len(caplog.records) == 0
 
 
-@requires_xspec
+@pytest.mark.parametrize("element,table,emsg",
+                         [("O3", "angr",
+                           "could not find element 'O3' in table 'angr'"),
+                          ("O", "foobar",
+                           "Unknown abundance table 'foobar'"),
+                          # It looks like XSPEC only throws the "unknown table"
+                          # error when the element is known, which means the
+                          # following error is not "Unknown abundance table".
+                          ("O3", "barfoo",
+                           "could not find element 'O3' in table 'barfoo'")
+                          ])
+def test_abund_get_invalid_element_table(element, table, emsg, caplog):
+    """Check what happens if sent the wrong element/table name.
+
+    Allow a combination of invalid/valid table and element names, as
+    long as at least one is invalid.
+
+    Users should never hit this case, as it requires explicit calls
+    to the _xspec.get_xsabund_table routine.
+
+    """
+
+    from sherpa.astro.xspec import _xspec
+
+    with pytest.raises(ValueError, match=f"^{emsg}$"):
+        _xspec.get_xsabund_table(table, element)
+
+    assert len(caplog.records) == 0
+
+
 def test_abund_set_invalid_name(caplog):
     """Check what happens if sent an unknown table
 
     It is unlikely that the name "foo-foo" will become valid.
     """
-
-    from sherpa.astro import xspec
 
     with pytest.raises(ValueError,
                        match="^Cannot read file 'foo-foo'.  It may not exist or contains invalid data$"):
@@ -357,14 +382,11 @@ def test_abund_set_invalid_name(caplog):
     assert len(caplog.records) == 0
 
 
-@requires_xspec
 def test_xsect_set_invalid_name(caplog):
     """Check what happens if sent an unknown table
 
     It is unlikely that the name "foo-foo" will become valid.
     """
-
-    from sherpa.astro import xspec
 
     with pytest.raises(ValueError,
                        match="^could not set XSPEC photoelectric cross-section to 'foo-foo'$"):
@@ -373,14 +395,11 @@ def test_xsect_set_invalid_name(caplog):
     assert len(caplog.records) == 0
 
 
-@requires_xspec
 def test_abund_get_dict():
     """Can we access the elemental settings?
 
     Make the same checks as test_abund_element
     """
-
-    from sherpa.astro import xspec
 
     oval = xspec.get_xsabund()
     assert oval != 'wilm'
@@ -399,15 +418,12 @@ def test_abund_get_dict():
                      abunds['Fe'])
 
 
-@requires_xspec
 def test_abund_set_dict():
     """Can we set a dict of abundances?
 
     We only set a sub-set of elements, with the rest being set to 0.
 
     """
-
-    from sherpa.astro import xspec
 
     oval = xspec.get_xsabund()
 
@@ -447,11 +463,8 @@ def test_abund_set_dict():
     assert xspec.get_xsabund() == oval
 
 
-@requires_xspec
 def test_abund_set_dict_invalid_key():
     """What happens if the key is not a number?"""
-
-    from sherpa.astro import xspec
 
     ovals = xspec.get_xsabundances()
 
@@ -468,11 +481,8 @@ def test_abund_set_dict_invalid_key():
     assert nvals == ovals
 
 
-@requires_xspec
 def test_abund_set_dict_invalid_value():
     """What happens if the value is not a number?"""
-
-    from sherpa.astro import xspec
 
     ovals = xspec.get_xsabundances()
 
@@ -548,8 +558,6 @@ def validate_xspec_state_setting(key, newval, altval):
         changed things).
     """
 
-    from sherpa.astro import xspec
-
     ostate = xspec.get_xsstate()
 
     def getfunc():
@@ -565,18 +573,14 @@ def validate_xspec_state_setting(key, newval, altval):
     assert xspec.get_xsstate() == ostate
 
 
-@requires_xspec
 def test_chatter_change():
     """Can we change the chatter setting."""
-
-    from sherpa.astro import xspec
 
     validate_xspec_setting(xspec.get_xschatter,
                            xspec.set_xschatter,
                            25, 35)
 
 
-@requires_xspec
 def test_abund_change_string():
     """Can we change the abundance setting: string
 
@@ -584,22 +588,17 @@ def test_abund_change_string():
     abundance names. It does not check the file I/O.
     """
 
-    from sherpa.astro import xspec
-
     validate_xspec_setting(xspec.get_xsabund,
                            xspec.set_xsabund,
                            'grsa', 'wilm')
 
 
-@requires_xspec
 def test_abund_change_file(tmp_path):
     """Can we change the abundance setting: file
 
     This test hard-codes the number of elements expected in the
     file.
     """
-
-    from sherpa.astro import xspec
 
     elems = {n: i * 0.1 for i, n in enumerate(ELEMENT_NAMES)}
 
@@ -629,11 +628,8 @@ def test_abund_change_file(tmp_path):
     assert out2 == out
 
 
-@requires_xspec
 def test_abund_change_file_subset(tmp_path):
     """What happens if send in too-few elements?"""
-
-    from sherpa.astro import xspec
 
     elems = {n: i * 0.1 for i, n in enumerate(ELEMENT_NAMES)
              if i < 10}
@@ -665,68 +661,94 @@ def test_abund_change_file_subset(tmp_path):
     assert out2 == out
 
 
-@requires_xspec
-def test_abund_change_file_subset(tmp_path):
-    """What happens if send in too-few elements?"""
-
-    from sherpa.astro import xspec
-
-    elems = {n: i * 0.1 for i, n in enumerate(ELEMENT_NAMES)
-             if i < 10}
-
-    tmpname = tmp_path / "abunds.xspec"
-    with open(tmpname, "w") as tfh:
-        for v in elems.values():
-            tfh.write(f"{v}\n")
+def test_get_xsabundances_table_name():
+    """Check we can get a different abundance table to the default."""
 
     oval = xspec.get_xsabund()
+    assert oval != "wilm"  # just in case
+
+    elems1 = xspec.get_xsabundances()
+    elems2 = xspec.get_xsabundances("wilm")
+    elems3 = xspec.get_xsabundances()
+
+    assert elems1 != elems2
+    assert elems1 == elems3  # just to check no change
+    check_abundances(elems2["H"],
+                     elems2["He"],
+                     elems2["Si"],
+                     elems2["Ar"],
+                     elems2["K"],
+                     elems2["Fe"])
+
+
+def test_get_xsabundances_table_name_file():
+    """Check we can get a different abundance table to the default.
+
+    Unlike test_get_xsabundances_table_name we load our own abundances
+    so we can definitely check they are being used.
+
+    """
+
+    orig = xspec.get_xsabund()
+    oelems = xspec.get_xsabundances()
+    assert orig != "file"  # as restoring this would be annoying
+
+    nelems = {"H": 1.0, "He": 0.2, "Fe": 2.3, "Zn": 1.3}
     try:
-        xspec.set_xsabund(str(tmpname))
+        xspec.set_xsabundances(nelems)
+        xspec.set_xsabund(orig)
 
-        abund = xspec.get_xsabund()
-        out = {n: xspec.get_xsabund(n)
-               for n in ELEMENT_NAMES}
-
+        got1 = xspec.get_xsabundances()
+        got2 = xspec.get_xsabundances("file")
     finally:
-        xspec.set_xsabund(oval)
+        xspec.set_xsabund(orig)
 
-    assert abund == 'file'
-    for i, n in enumerate(ELEMENT_NAMES):
-        if i < 10:
-            assert out[n] == pytest.approx(elems[n])
+    # Check that got2 matches what we expect and isn't the same as
+    # got1.
+    #
+    assert got1 == oelems
+    assert got1 != got2
+    for k, v in got2.items():
+        if k in nelems:
+            assert v == pytest.approx(nelems[k])
         else:
-            assert out[n] == pytest.approx(0)
+            assert v == pytest.approx(0.0)
 
 
-@requires_xspec
+def test_get_xsabundances_table_name_unknown():
+    """Check we error out if the table name is unknown.
+
+    I don't think there is a way to query XSPEC for the known
+    abundance tables, so we just have to hope we use a name that isn't
+    going to be used.
+
+    """
+
+    tbl = "not-an-abundance-table"
+    with pytest.raises(ValueError,
+                       match=f"^Unknown abundance table '{tbl}'$"):
+        xspec.get_xsabundances(tbl)
+
+
 def test_xset_change():
+
     """Can we change the xset setting.
     """
 
-    from sherpa.astro import xspec
+    with pytest.raises(KeyError):
+        xspec.get_xsxset(DEFAULT_XSET_NAME)
 
-    def getfunc():
-        return xspec.get_xsxset(DEFAULT_XSET_NAME)
+    try:
+        xspec.set_xsxset(DEFAULT_XSET_NAME.lower(), 'dummy value')
+        got = xspec.get_xsxset(DEFAULT_XSET_NAME)
+    finally:
+        # clear out the keyword
+        xspec.set_xsxset(DEFAULT_XSET_NAME, '')
 
-    def setfunc(val):
-        xspec.set_xsxset(DEFAULT_XSET_NAME.lower(), val)
-
-    val1 = 'dummy value'
-    val2 = 'a different setting'
-    validate_xspec_setting(getfunc, setfunc, val1, val2)
-
-    # A separate part of the XSET interface is that the settings
-    # are recorded in the XSPEC state maintained by the xspec
-    # module, so check that the stored value is included in this.
-    #
-    modelvals = xspec.get_xsstate()['modelstrings']
-    assert DEFAULT_XSET_NAME in modelvals
-
-    # Is it worth changing the code so we know which to check for?
-    assert modelvals[DEFAULT_XSET_NAME] in [val1, val2]
+    with pytest.raises(KeyError):
+        xspec.get_xsxset(DEFAULT_XSET_NAME)
 
 
-@requires_xspec
 def test_xsect_change():
     """Can we change the xsect setting: string
 
@@ -734,19 +756,14 @@ def test_xsect_change():
     abundance names. It does not check the file I/O.
     """
 
-    from sherpa.astro import xspec
-
     validate_xspec_setting(xspec.get_xsxsect,
                            xspec.set_xsxsect,
                            'obcm', 'vern')
 
 
-@requires_xspec
 def test_cosmo_change():
     """Can we change the cosmology settings.
     """
-
-    from sherpa.astro import xspec
 
     old_h0, old_q0, old_l0 = xspec.get_xscosmo()
 
@@ -772,12 +789,9 @@ def test_cosmo_change():
     assert nval_l0 == pytest.approx(new_l0)
 
 
-@requires_xspec
 def test_path_manager_change(tmp_path):
     """Can we change the manager-path setting?
     """
-
-    from sherpa.astro import xspec
 
     validate_xspec_setting(xspec.get_xspath_manager,
                            xspec.set_xspath_manager,
@@ -791,7 +805,6 @@ def test_path_manager_change(tmp_path):
 # are very basic.
 #
 
-@requires_xspec
 @pytest.mark.parametrize("arg", [{}, True])
 def test_set_xsstate_no_op(arg):
     """Just check we can sent in a "useless" argument.
@@ -801,12 +814,9 @@ def test_set_xsstate_no_op(arg):
 
     """
 
-    from sherpa.astro import xspec
-
     xspec.set_xsstate(arg)
 
 
-@requires_xspec
 def test_get_xsstate_keys():
     """Check get_xsstate returns the expected keys.
 
@@ -814,8 +824,6 @@ def test_get_xsstate_keys():
     the state in the requires_xspec decorator or essentially
     replicate the implementation of get_xsstate.
     """
-
-    from sherpa.astro import xspec
 
     ostate = xspec.get_xsstate()
     assert isinstance(ostate, dict)
@@ -825,42 +833,78 @@ def test_get_xsstate_keys():
         assert key in ostate
 
 
-@requires_xspec
-def test_set_xsstate_missing_key():
-    """Check set_xsstate does nothing if required key is missing.
+@pytest.mark.parametrize("miss_key",
+                         ["abund", "chatter", "cosmo", "xsect",
+                          "modelstrings", "paths"])
+def test_set_xsstate_missing_key(miss_key):
+    """Check set_xsstate handles a missing key.
 
     """
 
-    from sherpa.astro import xspec
-
     ostate = xspec.get_xsstate()
+    assert miss_key in ostate
+    for key, val in ostate.items():
+        if key == "abundances":
+            assert val is None
+        else:
+            assert val is not None
 
-    for val in ostate.values():
-        assert val is not None
+    def not_elem(value, vals):
+        """Pick the first item in vals that is not value"""
+        return [v for v in vals if v != value][0]
 
-    # paths is not a required key
+    # We need valid arguments as the values will get set with the
+    # set_xsstate(fake) call below.
     #
-    req_keys = ["abund", "chatter", "cosmo", "xsect",
-                "modelstrings"]
-
-    fake = {'abund': ostate['abund'] + '_copy',
-            'xsect': ostate['xsect'] + '_copy',
-            'chatter': -10,
-            'cosmo': (0.0, 0.0),  # two elements will cause a failure
-            'modelstrings': {'foo': 2, 'bar': None},
+    fake = {'abund': not_elem(ostate['abund'], ["angr", "aspl", "grsa"]),
+            'xsect': not_elem(ostate['xsect'], ["bcmc", "vern", "obcm"]),
+            'chatter': 10,
+            'cosmo': (50, 0.1, 0.4),
+            'modelstrings': {'foo': '2'},
             'paths': {'manager': '/dev/null'}}
 
-    for key in req_keys:
+    del fake[miss_key]
 
-        copy = fake.copy()
-        del copy[key]
-        xspec.set_xsstate(copy)
+    assert xspec.get_xsabund() != 'file'
+
+    try:
+        xspec.set_xsstate(fake)
 
         nstate = xspec.get_xsstate()
-        assert nstate == ostate
+        ncopy = nstate.copy()
+        del ncopy[miss_key]
+
+        # The key should be unchanged; the others set to those in
+        # fake. Checking the latter is a bit annoying.
+        #
+        assert nstate[miss_key] == ostate[miss_key]
+        for key, value in fake.items():
+            match key:
+                case "cosmo":
+                    assert ncopy[key] == pytest.approx(value)
+
+                case "modelstrings":
+                    for mkey, mvalue in value.items():
+                        assert ncopy[key][mkey.upper()] == mvalue
+
+                case _:
+                    assert ncopy[key] == value
+
+    finally:
+        xspec.set_xsstate(ostate)
+
+        # Revert any unwanted settings (since we do not clear out
+        # the old settings).
+        #
+        for key in fake.get("modelstrings", {}).keys():
+            xspec.set_xsxset(key, "")
+
+    # Safety check (this was not being reset correctly when working on
+    # using set_xsabund_vector and the abundances state setting).
+    #
+    assert xspec.get_xsabund() != 'file'
 
 
-@requires_xspec
 def test_set_xsstate_abund():
     """Check set_xsstate works for abundance.
     """
@@ -868,7 +912,6 @@ def test_set_xsstate_abund():
     validate_xspec_state_setting('abund', 'lodd', 'wilm')
 
 
-@requires_xspec
 def test_set_xsstate_xsect():
     """Check set_xsstate works for cross sections.
     """
@@ -876,7 +919,6 @@ def test_set_xsstate_xsect():
     validate_xspec_state_setting('xsect', 'vern', 'obcm')
 
 
-@requires_xspec
 def test_set_xsstate_chatter():
     """Check set_xsstate works for chatter.
     """
@@ -884,15 +926,13 @@ def test_set_xsstate_chatter():
     validate_xspec_state_setting('chatter', 5, 15)
 
 
-@requires_xspec
 def test_set_xsstate_xset():
     """Check set_xsstate works for an xset command.
     """
 
-    from sherpa.astro import xspec
-
     ostate = xspec.get_xsstate()
 
+    # Ensure we use an unknown-to-Sherpa keyword.
     key = 'a-test-keyword'
     val = '/foo/bar/baz.pha'
     while key in ostate['modelstrings']:
@@ -900,42 +940,32 @@ def test_set_xsstate_xset():
 
     ukey = key.upper()
 
-    # There should be no value for this key (since it isn't
-    # in modelstrings by construction).
+    # There should be no value for this key.
     #
-    assert key not in xspec.modelstrings
-    assert xspec.get_xsxset(key) == ''
+    assert key not in xspec.get_xsxset()
+    with pytest.raises(KeyError):
+        xspec.get_xsxset(key)
 
     nstate = copy.deepcopy(ostate)
     nstate['modelstrings'][key] = val
     xspec.set_xsstate(nstate)
 
     assert xspec.get_xsxset(key) == val
-    assert ukey in xspec.modelstrings
-    assert xspec.modelstrings[ukey] == val
+    modelstrings = xspec.get_xsxset()
+    assert ukey in modelstrings
+    assert modelstrings[ukey] == val
 
     xspec.set_xsstate(ostate)
 
-    # Unfortunately, due to there being no attempt at clearing out the
-    # XSET settings (e.g. removing existing settings before restoring
-    # the state), the following tests fail.
-    #
-    # TODO: the code should probably be updated to fix this
-    #
-    # assert xspec.get_xsxset(key) == ''
-    # assert xspec.get_xsstate() == ostate
+    with pytest.raises(KeyError):
+        assert xspec.get_xsxset(key)
 
-    xspec.set_xsxset(key, '')
-    del xspec.modelstrings[ukey]
     assert xspec.get_xsstate() == ostate
 
 
-@requires_xspec
 def test_set_xsstate_path_manager():
     """Check set_xsstate works for the manager path
     """
-
-    from sherpa.astro import xspec
 
     ostate = xspec.get_xsstate()
     opath = xspec.get_xspath_manager()
@@ -973,23 +1003,52 @@ def test_set_xsstate_path_manager():
     # assert xspec.get_xsstate() == ostate
 
     xspec.set_xspath_manager(opath)
-    # should really clear out xspec.xspecpaths
+    # should really clear out xspec.xsstate["paths"]
+
+
+def test_set_xsstate_abundances():
+    """Check we can restore manually-created abundances.
+    """
+
+    oabund = xspec.get_xsabund()
+    assert oabund != "file"
+
+    ostate = xspec.get_xsstate()
+
+    xspec.set_xsabundances({"H": 1, "He": 0.6, "C": 0.5, "Fe": 0.25, "Zn": 0.1})
+
+    nstate = xspec.get_xsstate()
+
+    # Change the abundances so we know the set_xsstate call works
+    xspec.set_xsabund("angr")
+    assert xspec.get_xsabund() == "angr"
+
+    xspec.set_xsstate(nstate)
+    assert xspec.get_xsabund() == "file"
+    assert xspec.get_xsabund("H") == pytest.approx(1)
+    assert xspec.get_xsabund("He") == pytest.approx(0.6)
+    assert xspec.get_xsabund("C") == pytest.approx(0.5)
+    assert xspec.get_xsabund("Fe") == pytest.approx(0.25)
+    assert xspec.get_xsabund("Cu") == pytest.approx(0.0)
+    assert xspec.get_xsabund("Zn") == pytest.approx(0.1)
+
+    xspec.set_xsstate(ostate)
+    assert xspec.get_xsabund() == oabund
 
 
 @requires_data
 @requires_fits
-@requires_xspec
-def test_read_xstable_model(make_data_path):
+@pytest.mark.parametrize("usepath", [True, False])
+def test_read_xstable_model(usepath, make_data_path):
     """Limited test (only one file).
 
     Evaluation tests using this model are in
     sherpa.astro.xspec.tests.test_xspec.
     """
 
-    from sherpa.astro import xspec
-
     path = make_data_path('xspec-tablemodel-RCS.mod')
-    tbl = xspec.read_xstable_model('bar', path)
+    filename = Path(path) if usepath else path
+    tbl = xspec.read_xstable_model('bar', filename)
 
     assert tbl.name == 'bar'
     assert isinstance(tbl, xspec.XSTableModel)
@@ -1016,7 +1075,6 @@ def test_read_xstable_model(make_data_path):
         assert not(p.frozen)
 
 
-@requires_xspec
 @pytest.mark.parametrize("clsname", ["powerlaw", "wabs"])
 def test_xspec_model_requires_bins(clsname, xsmodel):
     """Ensure you can not call with a single grid for the energies.
@@ -1031,7 +1089,6 @@ def test_xspec_model_requires_bins(clsname, xsmodel):
         mdl([0.1, 0.2, 0.3, 0.4])
 
 
-@requires_xspec
 @pytest.mark.parametrize("clsname", ["powerlaw", "wabs"])
 def test_xspec_model_requires_bins_low_level(clsname, xsmodel):
     """Ensure you can not call with a single grid for the energies (calc).
@@ -1046,14 +1103,18 @@ def test_xspec_model_requires_bins_low_level(clsname, xsmodel):
         mdl.calc([p.val for p in mdl.pars], [0.1, 0.2, 0.3, 0.4])
 
 
-@requires_xspec
-@pytest.mark.parametrize("clsname", ["powerlaw", "wabs"])
-def test_xspec_model_requires_bins_very_low_level(clsname, xsmodel):
+@pytest.mark.parametrize("clsname,hasnorm",
+                         [("powerlaw", True),
+                          ("wabs", False)]
+                         )
+def test_xspec_model_requires_bins_very_low_level(clsname, hasnorm, xsmodel):
     """Check we can use a single grid for direct access (_calc).
 
     This is the flip side to test-xspec_model_requires_bins_low_level
     """
 
+    # hasnorm could be identified from mdl, but by making it an input to
+    # the test we can check things are behaving as expected
     mdl = xsmodel(clsname)
 
     # pick a range which does not evaluate to 0 for wabs
@@ -1064,7 +1125,11 @@ def test_xspec_model_requires_bins_very_low_level(clsname, xsmodel):
     y1 = mdl(elo, ehi)
     assert y1.size == elo.size
 
-    y2 = mdl._calc([p.val for p in mdl.pars], egrid)
+    if hasnorm:
+        y2 = mdl.pars[-1].val * mdl._calc([p.val for p in mdl.pars[:-1]], egrid)
+    else:
+        y2 = mdl._calc([p.val for p in mdl.pars], egrid)
+
     assert y2.size == elo.size + 1
 
     # Scale by the median value so we have values ~ 1 for comparison
@@ -1081,14 +1146,11 @@ def test_xspec_model_requires_bins_very_low_level(clsname, xsmodel):
 
 @requires_fits
 @requires_data
-@requires_xspec
 def test_xspec_tablemodel_requires_bin_edges(make_data_path):
     """Check we can not call a table model with a single grid.
 
     This used to be supported in Sherpa 4.13 and before.
     """
-
-    from sherpa.astro import xspec
 
     path = make_data_path('xspec-tablemodel-RCS.mod')
     tbl = xspec.read_xstable_model('bar', path)
@@ -1100,14 +1162,11 @@ def test_xspec_tablemodel_requires_bin_edges(make_data_path):
 
 @requires_fits
 @requires_data
-@requires_xspec
 def test_xspec_tablemodel_requires_bin_edges_low_level(make_data_path):
     """Check we can not call a table model with a single grid (calc).
 
     This used to be supported in Sherpa 4.13 and before.
     """
-
-    from sherpa.astro import xspec
 
     path = make_data_path('xspec-tablemodel-RCS.mod')
     tbl = xspec.read_xstable_model('bar', path)
@@ -1117,7 +1176,6 @@ def test_xspec_tablemodel_requires_bin_edges_low_level(make_data_path):
         tbl.calc([p.val for p in tbl.pars], [0.1, 0.2, 0.3, 0.4])
 
 
-@requires_xspec
 def test_xspec_convolutionmodel_requires_bin_edges():
     """Check we can not call a convolution model with a single grid.
 
@@ -1140,7 +1198,6 @@ def test_xspec_convolutionmodel_requires_bin_edges():
             mdl([0.1, 0.2, 0.3, 0.4])
 
 
-@requires_xspec
 def test_xspec_convolutionmodel_requires_bin_edges_low_level():
     """Check we can not call a convolution model with a single grid (calc).
 
@@ -1165,11 +1222,8 @@ def test_xspec_convolutionmodel_requires_bin_edges_low_level():
 
 @requires_data
 @requires_fits
-@requires_xspec
 def test_evaluate_xspec_additive_model_beyond_grid(make_data_path):
     """Can we extend an additive table model beyond its grid?"""
-
-    from sherpa.astro import xspec
 
     path = make_data_path('xspec-tablemodel-RCS.mod')
     tbl = xspec.read_xstable_model('bar', path)
@@ -1195,12 +1249,9 @@ def test_evaluate_xspec_additive_model_beyond_grid(make_data_path):
 
 @requires_data
 @requires_fits
-@requires_xspec
 def test_create_xspec_multiplicative_model(make_data_path):
     """Can we load multiplicative table models?
     """
-
-    from sherpa.astro import xspec
 
     path = make_data_path('testpcfabs.mod')
     tbl = xspec.read_xstable_model('bar', path)
@@ -1231,7 +1282,6 @@ def test_create_xspec_multiplicative_model(make_data_path):
 
 @requires_data
 @requires_fits
-@requires_xspec
 def test_evaluate_xspec_multiplicative_model(make_data_path):
     """Can we evaluate multiplicative table models?
 
@@ -1240,8 +1290,6 @@ def test_evaluate_xspec_multiplicative_model(make_data_path):
     table models (and other XSPEC models) - as it is assumed that
     this logic has been tested.
     """
-
-    from sherpa.astro import xspec
 
     path = make_data_path('testpcfabs.mod')
     tbl = xspec.read_xstable_model('bar', path)
@@ -1295,7 +1343,6 @@ def test_evaluate_xspec_multiplicative_model(make_data_path):
         assert y[-1] == pytest.approx(1.0)
 
 
-@requires_xspec
 def test_ismabs_parameter_name_clashes():
     """Check the work around for the ismabs XSPEC 12.9.1 name clashes.
 
@@ -1317,8 +1364,6 @@ def test_ismabs_parameter_name_clashes():
     they work too.
 
     """
-
-    from sherpa.astro import xspec
 
     mdl = xspec.XSismabs()
     assert len(mdl.pars) == 31
@@ -1373,7 +1418,6 @@ def test_ismabs_parameter_name_clashes():
 
 @requires_data
 @requires_fits
-@requires_xspec
 def test_xstbl_link_parameter_evaluation(make_data_path):
     """See also sherpa/models/test_parameter::test_link_parameter_setting
 
@@ -1385,8 +1429,6 @@ def test_xstbl_link_parameter_evaluation(make_data_path):
     DJB has checked that this code causes a segfault on linux without
     a fix for #742.
     """
-
-    from sherpa.astro import xspec
 
     path = make_data_path('xspec-tablemodel-RCS.mod')
     tbl = xspec.read_xstable_model('bar', path)
@@ -1421,7 +1463,6 @@ def test_xstbl_link_parameter_evaluation(make_data_path):
         tbl(glo, ghi)
 
 
-@requires_xspec
 @pytest.mark.parametrize("clsname", ["powerlaw", "wabs"])
 def test_integrate_setting(clsname, xsmodel):
     """Can we change the integrate setting?
@@ -1458,7 +1499,6 @@ def test_integrate_setting(clsname, xsmodel):
     assert y2 == pytest.approx(y1)
 
 
-@requires_xspec
 @pytest.mark.parametrize("clsname", ["powerlaw", "wabs"])
 def test_integrate_setting_con(clsname, xsmodel):
     """Can we change the integrate setting of convolution models.
@@ -1510,7 +1550,6 @@ def test_integrate_setting_con(clsname, xsmodel):
     assert y2 == pytest.approx(y1)
 
 
-@requires_xspec
 @pytest.mark.parametrize("val", [1.5, 7.5])
 def test_xsparameter_within_limit(val):
     """What happens if we pass outside soft but within hard range?
@@ -1527,7 +1566,6 @@ def test_xsparameter_within_limit(val):
     assert not p.frozen
 
 
-@requires_xspec
 @pytest.mark.parametrize("val", [1, 8])
 def test_xsparameter_at_limit(val):
     """What happens if we pass outside soft but at hard limit?
@@ -1543,7 +1581,6 @@ def test_xsparameter_at_limit(val):
     assert not p.frozen
 
 
-@requires_xspec
 @pytest.mark.parametrize("base", [False, True])
 @pytest.mark.parametrize("val", [0, 10])
 def test_xsparameter_exceed_limit(base, val):
@@ -1564,7 +1601,6 @@ def test_xsparameter_exceed_limit(base, val):
     assert not p.frozen
 
 
-@requires_xspec
 @pytest.mark.parametrize("val", [0, 10])
 def test_xsparameter_change_limit_larger(val, caplog):
     """Can we change the hard limits to increase the range?
@@ -1585,7 +1621,6 @@ def test_xsparameter_change_limit_larger(val, caplog):
     assert not p.frozen
 
 
-@requires_xspec
 @pytest.mark.parametrize("label,limit", [("min", 3), ("max", 6)])
 def test_xsparameter_change_limit_smaller(label, limit, caplog):
     """Can we change the hard limits to decrease the range?
@@ -1609,7 +1644,6 @@ def test_xsparameter_change_limit_smaller(label, limit, caplog):
     assert getattr(p, f'{label}') == pytest.approx(limit)
 
 
-@requires_xspec
 @pytest.mark.parametrize("label,limit", [("min", 6), ("max", 4)])
 def test_xsparameter_change_limit_smaller_warning(label, limit, caplog):
     """Can we change the hard limits to decrease the range?
@@ -1648,7 +1682,6 @@ def test_xsparameter_change_limit_smaller_warning(label, limit, caplog):
     assert msg == expected
 
 
-@requires_xspec
 @pytest.mark.parametrize("val", [0, 10])
 def test_xsparameter_set(val, caplog):
     """Can we use set?"""
@@ -1667,7 +1700,6 @@ def test_xsparameter_set(val, caplog):
     assert len(caplog.records) == 0
 
 
-@requires_xspec
 @pytest.mark.parametrize("label,limit", [("min", 6), ("max", 4)])
 def test_xsparameter_set_change_val(label, limit, caplog):
     """Can we use set?"""
@@ -1708,7 +1740,6 @@ def test_xsparameter_set_change_val(label, limit, caplog):
     assert msg == expected
 
 
-@requires_xspec
 @pytest.mark.parametrize("base", [True, False])
 def test_xsparameter_limits(base):
     """Do we record the limits correctly?"""
@@ -1730,7 +1761,6 @@ def test_xsparameter_limits(base):
     assert p.hard_max == pytest.approx(8)
 
 
-@requires_xspec
 @pytest.mark.parametrize("clsname", ["XSpowerlaw", "XSphabs"])
 def test_model_can_send_spectrumnumber_indiv(clsname):
     """Check we can send spectrumNumber to individual models.
@@ -1740,22 +1770,17 @@ def test_model_can_send_spectrumnumber_indiv(clsname):
     the spectrumNumber argument.
     """
 
-    from sherpa.astro import xspec
-
     mdl = getattr(xspec, clsname)("tmp")
     egrid = np.arange(0.3, 0.4, 0.01)
     # This fails
     mdl(egrid[:-1], egrid[1:], spectrumNumber=2)
 
 
-@requires_xspec
 def test_model_can_send_spectrumnumber_indiv_con():
     """Check we can send spectrumNumber to individual models: convolution
 
     All we do is check that the model can be called.
     """
-
-    from sherpa.astro import xspec
 
     base = xspec.XSpowerlaw("tmp")
     con = xspec.XScflux("tmp2")
@@ -1768,7 +1793,6 @@ def test_model_can_send_spectrumnumber_indiv_con():
     mdl(egrid[:-1], egrid[1:], spectrumNumber=2)
 
 
-@requires_xspec
 def test_model_can_send_spectrumnumber_combine():
     """Check the spectrumNumber is sent through.
 
@@ -1781,9 +1805,6 @@ def test_model_can_send_spectrumnumber_combine():
     a number of features.
     """
 
-    from sherpa.astro import xspec
-    from sherpa.models import Parameter
-
     # We use the first parameter to identify what model is being
     # called (relying on the test to change the index value of the
     # model components).
@@ -1791,7 +1812,8 @@ def test_model_can_send_spectrumnumber_combine():
     args = []
     def test(cls, pars, lo, hi, spectrumNumber=5):
         args.append((spectrumNumber, pars[0]))
-        return pars[1] * np.ones_like(lo)
+        # The 'norm' parameter is not sent to this routine.
+        return np.ones_like(lo)
 
     def testcon(cls, pars, fluxes, lo, hi, spectrumNumber=9):
         args.append((spectrumNumber, "con"))
@@ -1825,9 +1847,9 @@ def test_model_can_send_spectrumnumber_combine():
     # As we evaluate the models multiple times with the same
     # arguments we need to ensure the models are not cached.
     #
-    m1._use_caching = False
-    m2._use_caching = False
-    # comb._use_caching = False  no cache for composite models
+    m1.cache = 0
+    m2.cache = 0
+    # comb.cache = 0  no cache for composite models
 
     egrid = np.arange(1, 4)
     elo = egrid[:-1]
@@ -1883,21 +1905,19 @@ def test_model_can_send_spectrumnumber_combine():
     assert args[2][1] == "con"
 
 
-@requires_xspec
 def test_model_can_send_spectrumnumber_combine_non_xspec():
     """Check the spectrumNumber is sent through with non-XSPEC models.
 
     An extension of test_model_can_send_spectrumnumber_combine()
     """
 
-    from sherpa.astro import xspec
-    from sherpa.models import Parameter
     from sherpa.models.basic import Scale1D
 
     args = []
     def test(cls, pars, lo, hi, spectrumNumber=5):
         args.append((spectrumNumber, pars[0]))
-        return pars[1] * np.ones_like(lo)
+        # The 'norm' parameter is not sent to this routine.
+        return np.ones_like(lo)
 
     class TestSpectrumNumber2(xspec.XSAdditiveModel):
         _calc = test
@@ -1914,8 +1934,8 @@ def test_model_can_send_spectrumnumber_combine_non_xspec():
     m2 = Scale1D("m2")
     m2.c0 = 1.5
 
-    m1._use_caching = False
-    m2._use_caching = False
+    m1.cache = 0
+    m2.cache = 0
 
     # These should evaluate to the same thing.
     #
@@ -1942,7 +1962,6 @@ def test_model_can_send_spectrumnumber_combine_non_xspec():
     assert y12 == pytest.approx([2, 2, 2])
 
 
-@requires_xspec
 def test_xspec_model_kwarg_cached_not_needed():
     """Does the cache recognize when a kwarg has changed?
 
@@ -1962,8 +1981,6 @@ def test_xspec_model_kwarg_cached_not_needed():
     spectrumNumber argument will be added to model calls.
 
     """
-
-    from sherpa.astro import xspec
 
     mdl = xspec.XSpowerlaw()
 
@@ -1992,7 +2009,6 @@ def test_xspec_model_kwarg_cached_not_needed():
     assert y3 == pytest.approx(y1)
 
 
-@requires_xspec
 @requires_data
 @requires_fits
 @pytest.mark.parametrize("addmodel", [0, 1])
@@ -2006,8 +2022,6 @@ def test_table_mod_negative_delta_1850(addmodel, redshift, escale, make_data_pat
     the same time (to avoid having to read things in multiple times).
 
     """
-
-    from sherpa.astro import xspec
 
     name = f"smod{addmodel}{redshift}{escale}.tmod"
     infile = make_data_path(f"xspec_table_models/{name}")
@@ -2042,15 +2056,12 @@ def test_table_mod_negative_delta_1850(addmodel, redshift, escale, make_data_pat
     assert len(parnames) == idx
 
 
-@requires_xspec
 @requires_data
 @requires_fits
 def test_table_mod_add(make_data_path):
     """Check the additive model is behaving as expected. No z/escale
 
     """
-
-    from sherpa.astro import xspec
 
     name = "smod100.tmod"
     infile = make_data_path(f"xspec_table_models/{name}")
@@ -2061,11 +2072,21 @@ def test_table_mod_add(make_data_path):
     elo = egrid[:-1]
     ehi = egrid[1:]
 
-    expected = [0, 0, 22.5, 6, 54, 56, 39.5, 0]
+    # The "invalid parameter range" value depents on the XSPEC
+    # version. The table model uses 0 for low and 5 for hi
+    # (LOELIMIT, HIELIMIT keywords).
+    #
+    # Why this is not scaled by the bin width is unclear as other
+    # cases it is.
+    #
+    null_lo = 0
+    null_hi = 0 if xspec_version < (13, 0, 0) else 5
+
+    expected = [null_lo, null_lo, 22.5, 6, 54, 56, 39.5, null_hi]
     assert tbl(elo, ehi) == pytest.approx(expected)
 
     tbl.lscale = 0
-    expected = [0, 0, 15, 12, 52, 48, 15, 0]
+    expected = [null_lo, null_lo, 15, 12, 52, 48, 15, null_hi]
     assert tbl(elo, ehi) == pytest.approx(expected)
 
 
@@ -2080,21 +2101,27 @@ def test_table_mod_add(make_data_path):
 # Note that this gives photon/cm^2/s/keV and model evaluation
 # gives photon/cm^2/s.
 #
-ADD_TABLE_BASIC = [0, 0, 0, 75, 150] + [15] * 4 + [100] * 4 + \
-    [140] * 5 + [375, 20, 0, 0, 0, 0]
-ADD_TABLE_Z1 = [0, 82.5, 15, 57.5, 100, 120, 140, 140, 197.5] + [0] * 15
-ADD_TABLE_E2 = [0] * 8 + [37.5] * 2 + [75] * 2 + [7.5] * 8 + [50] * 4
+# IN XSPEC 13.0.0, additive table models now use LOELIMIT/HIELIMIT
+# instead of 0 for out-of-band values. For the smodxxx tables
+# the lo limit is 0 and 5 for the hi limit.
+#
+ADD_NULL_LO = 0
+ADD_NULL_HI = 0 if xspec_version < (13, 0, 0) else 5
+
+ADD_TABLE_BASIC = [ADD_NULL_LO] * 3 + [75, 150] + [15] * 4 + [100] * 4 + \
+    [140] * 5 + [375, 20] + [ADD_NULL_HI / 0.1] * 4
+ADD_TABLE_Z1 = [ADD_NULL_LO] + [82.5, 15, 57.5, 100, 120, 140, 140, 197.5] + \
+    [ADD_NULL_HI / 0.1] * 15
+ADD_TABLE_E2 = [ADD_NULL_LO] * 8 + [37.5] * 2 + [75] * 2 + [7.5] * 8 + \
+    [50] * 4  # note: these "hi" values do not depend on XSPEC version
 
 
-@requires_xspec
 @requires_data
 @requires_fits
 def test_table_mod_add_redshift(make_data_path):
     """Check the additive model is behaving as expected with redshift. No escale.
 
     """
-
-    from sherpa.astro import xspec
 
     name = "smod110.tmod"
     infile = make_data_path(f"xspec_table_models/{name}")
@@ -2114,15 +2141,12 @@ def test_table_mod_add_redshift(make_data_path):
     assert tbl(elo, ehi) / de == pytest.approx(ADD_TABLE_Z1, rel=2e-6)
 
 
-@requires_xspec
 @requires_data
 @requires_fits
 def test_table_mod_add_escale(make_data_path):
     """Check the additive model is behaving as expected with escale. No z.
 
     """
-
-    from sherpa.astro import xspec
 
     name = "smod101.tmod"
     infile = make_data_path(f"xspec_table_models/{name}")
@@ -2142,7 +2166,6 @@ def test_table_mod_add_escale(make_data_path):
     assert tbl(elo, ehi) / de == pytest.approx(ADD_TABLE_E2, rel=2e-6)
 
 
-@requires_xspec
 @requires_data
 @requires_fits
 def test_table_mod_add_escale_redshift(make_data_path):
@@ -2152,8 +2175,6 @@ def test_table_mod_add_escale_redshift(make_data_path):
     parameters the wrong way round.
 
     """
-
-    from sherpa.astro import xspec
 
     name = "smod111.tmod"
     infile = make_data_path(f"xspec_table_models/{name}")
@@ -2178,15 +2199,12 @@ def test_table_mod_add_escale_redshift(make_data_path):
     assert tbl(elo, ehi) / de == pytest.approx(ADD_TABLE_E2, rel=2e-6)
 
 
-@requires_xspec
 @requires_data
 @requires_fits
 def test_table_mod_mul(make_data_path):
     """Check the multiplicative model is behaving as expected. No z/escale
 
     """
-
-    from sherpa.astro import xspec
 
     name = "smod000.tmod"
     infile = make_data_path(f"xspec_table_models/{name}")
@@ -2222,15 +2240,12 @@ MUL_TABLE_Z1 = [0, 13.2, 6, 23, 40, 50 + 10/3, 70, 70, 19.75] + [5] * 15
 MUL_TABLE_E2 = [0] * 8 + [7.5] * 2 + [15] * 2 + [6] * 8 + [40] * 4
 
 
-@requires_xspec
 @requires_data
 @requires_fits
 def test_table_mod_mul_redshift(make_data_path):
     """Check the multiplicative model is behaving as expected with redshift. No escale.
 
     """
-
-    from sherpa.astro import xspec
 
     name = "smod010.tmod"
     infile = make_data_path(f"xspec_table_models/{name}")
@@ -2249,15 +2264,12 @@ def test_table_mod_mul_redshift(make_data_path):
     assert tbl(elo, ehi) == pytest.approx(MUL_TABLE_Z1, rel=2e-6)
 
 
-@requires_xspec
 @requires_data
 @requires_fits
 def test_table_mod_mul_escale(make_data_path):
     """Check the multiplicative model is behaving as expected with escale. No z.
 
     """
-
-    from sherpa.astro import xspec
 
     name = "smod001.tmod"
     infile = make_data_path(f"xspec_table_models/{name}")
@@ -2276,7 +2288,6 @@ def test_table_mod_mul_escale(make_data_path):
     assert tbl(elo, ehi) == pytest.approx(MUL_TABLE_E2, rel=2e-6)
 
 
-@requires_xspec
 @requires_data
 @requires_fits
 def test_table_mod_mul_escale_redshift(make_data_path):
@@ -2286,8 +2297,6 @@ def test_table_mod_mul_escale_redshift(make_data_path):
     parameters the wrong way round.
 
     """
-
-    from sherpa.astro import xspec
 
     name = "smod011.tmod"
     infile = make_data_path(f"xspec_table_models/{name}")

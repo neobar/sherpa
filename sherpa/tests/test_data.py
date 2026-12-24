@@ -830,11 +830,6 @@ def test_data2_get_dims_no_shape(data):
 
 
 @pytest.mark.parametrize("data", DATA_2D_CLASSES, indirect=True)
-def test_data2_get_axes(data):
-    numpy.testing.assert_array_equal(data.get_axes(), (X_ARRAY+1, X_ARRAY+1))
-
-
-@pytest.mark.parametrize("data", DATA_2D_CLASSES, indirect=True)
 def test_data2_get_img(data):
     numpy.testing.assert_array_equal(data.get_img(), Y_2D_RAW)
 
@@ -1321,7 +1316,7 @@ def test_data_filter_invalid_size_scalar():
     x = numpy.asarray([1, 2, 5])
     d = Data1D('x', x, x)
     d.ignore(None, 2)
-    assert d.mask == pytest.approx([False, False, True])
+    assert d.mask == pytest.approx(numpy.asarray([False, False, True]))
 
     with pytest.raises(DataErr,
                        match="Array must be a sequence or None"):
@@ -1567,7 +1562,7 @@ def test_data1dint_check_limit(ignore, lo, hi, evals):
 
     c1, c2, c3 = evals
     expected = [vout] * c1 + [vin] * c2 + [vout] * c3
-    assert d.mask == pytest.approx(expected)
+    assert d.mask == pytest.approx(numpy.asarray(expected))
 
 
 def test_filter_apply_none():
@@ -1751,13 +1746,6 @@ def test_data2dint_get_x1label(make_data2dint):
 
 def test_data2dint_get_ylabel(make_data2dint):
     assert make_data2dint.get_ylabel() == "y"
-
-
-def test_data2dint_get_axes(make_data2dint):
-    axes = make_data2dint.get_axes()
-    assert len(axes) == 2
-    assert (axes[0] == [1]).all()
-    assert (axes[1] == [1, 2]).all()
 
 
 def test_data2dint_notice(make_data2dint):
@@ -1993,7 +1981,7 @@ def test_mask_sent_array_non_bool():
     expected = [True, False, True, False, True, True, False, True, False, True]
 
     data.mask = mask
-    assert data.mask == pytest.approx(expected)
+    assert data.mask == pytest.approx(numpy.asarray(expected))
 
 
 @pytest.mark.parametrize("data", ALL_DATA_CLASSES, indirect=True)

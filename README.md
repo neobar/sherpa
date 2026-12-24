@@ -1,9 +1,9 @@
-![Build Status: Conda](https://github.com/sherpa/sherpa/workflows/Conda%20CI/badge.svg)
-![Build Status: Pip](https://github.com/sherpa/sherpa/workflows/Pip%20CI/badge.svg)
+![Build Status: Conda](https://github.com/sherpa/sherpa/actions/workflows/ci-conda-workflow.yml/badge.svg)
+![Build Status: Pip](https://github.com/sherpa/sherpa/actions/workflows/ci-pip-workflow.yml/badge.svg)
 [![Documentation Status](https://readthedocs.org/projects/sherpa/badge/)](https://sherpa.readthedocs.io/)
 [![DOI](https://zenodo.org/badge/683/sherpa/sherpa.svg)](https://zenodo.org/badge/latestdoi/683/sherpa/sherpa)
 [![GPLv3+ License](https://img.shields.io/badge/license-GPLv3+-blue.svg)](https://www.gnu.org/copyleft/gpl.html)
-![Python version](https://img.shields.io/badge/Python-3.10,3.11,3.12-green.svg?style=flat)
+![Python version](https://img.shields.io/badge/Python-3.11,3.12,3.13,3.14-green.svg?style=flat)
 
 <!-- TOC *generated with [DocToc](https://github.com/thlorenz/doctoc)* -->
 **Table of Contents**
@@ -46,9 +46,9 @@ What can you do with Sherpa?
 
 Documentation for Sherpa is available at
 [Read The Docs](https://sherpa.readthedocs.io/)
-and also for [Sherpa in CIAO](http://cxc.harvard.edu/sherpa/).
+and also for [Sherpa in CIAO](https://cxc.harvard.edu/sherpa/).
 
-A [Quick Start Tutorial](http://nbviewer.ipython.org/github/sherpa/sherpa/tree/main/notebooks/SherpaQuickStart.ipynb)
+A [Quick Start Tutorial](https://nbviewer.ipython.org/github/sherpa/sherpa/tree/main/notebooks/SherpaQuickStart.ipynb)
 is included in the `notebooks` folder and can be opened with an `ipython notebook`.
 
 Acknowledging or Citing Sherpa
@@ -74,7 +74,7 @@ the terms of the GNU General Public License as published by the Free Software
 Foundation, either version 3 of the License, or (at your option) any later
 version. A copy of the GNU General Public License can be found in the
 `LICENSE` file provided with the source code, or from the
-[Free Software Foundation](http://www.gnu.org/licenses/).
+[Free Software Foundation](https://www.gnu.org/licenses/).
 
 How To Install Sherpa
 =====================
@@ -86,7 +86,8 @@ documentation, and should be read if the following is not sufficient.
 It is strongly recommended that some form of *virtual environment* is
 used with Sherpa.
 
-Sherpa is tested against Python versions 3.10 and 3.11 with experimental support for Python 3.12.
+Sherpa is tested against Python versions 3.11 to 3.14. There is
+currently no support for the free-threaded version of Python.
 
 The last version of Sherpa which supported Python 2.7 is
 [Sherpa 4.11.1](https://doi.org/10.5281/zenodo.3358134).
@@ -95,8 +96,8 @@ Using Conda
 --------------
 
 Sherpa is provided for both Linux and macOS operating systems running
-Python 3.10, 3.11, and (experimental) 3.12. It can be installed with the `conda`
-package manager by saying
+Python 3.11 to 3.13. It can be installed with the `conda` package
+manager by saying
 
     $ conda install -c https://cxc.cfa.harvard.edu/conda/sherpa -c conda-forge sherpa
 
@@ -125,13 +126,18 @@ History
 =======
 
 Sherpa is developed by the [Chandra X-ray
-Observatory](http://chandra.harvard.edu/) to provide fitting and modelling
-capabilities to the [CIAO](http://cxc.harvard.edu/ciao/) analysis package. It
+Observatory](https://chandra.harvard.edu/) to provide fitting and modelling
+capabilities to the [CIAO](https://cxc.harvard.edu/ciao/) analysis package. It
 has been released onto [GitHub](https://github.com/sherpa/sherpa) for users to
 extend (whether to other areas of Astronomy or in other domains).
 
 Release History
 ---------------
+4.19.0 (or latest): 08 October 2026 [![DOI](https://zenodo.org/badge/18777006.svg)](https://doi.org/10.5281/zenodo.593753)
+
+4.18.0: 07 October 2025 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.17288983.svg)](https://doi.org/10.5281/zenodo.17288983)
+
+4.17.1: 13 May 2025 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.15397764.svg)](https://doi.org/10.5281/zenodo.15397764)
 
 4.17.0: 09 October 2024 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.13909532.svg)](https://doi.org/10.5281/zenodo.13909532)
 

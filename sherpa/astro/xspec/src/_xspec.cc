@@ -1,4 +1,4 @@
-//  Copyright (C) 2007, 2015 - 2024
+//  Copyright (C) 2007, 2015-2026
 //  Smithsonian Astrophysical Observatory
 //
 //
@@ -39,6 +39,145 @@
 //
 #include <XSFunctions/funcWrappers.h>
 #include <XSFunctions/functionMap.h>
+
+
+// Case-insensitive search.
+//
+static bool is_latest(const std::string &value)
+{
+  std::string check = value;
+  std::transform(check.begin(), check.end(), check.begin(),
+		 [](unsigned char c) { return std::tolower(c); });
+  return (check == "latest");
+}
+
+
+template <const std::string &getfunc(),
+          void setfunc(const std::string&)>
+static void set_if_latest(const std::map<std::string, std::string> versionMap,
+                          const std::string &key,
+                          const std::string &def)
+{
+
+  if (!is_latest(getfunc())) {
+    return;
+  }
+
+  auto it = versionMap.find(key);
+  if (it == versionMap.end()) {
+    setfunc(def);
+  } else {
+    setfunc(it->second);
+  }
+}
+
+
+// As of XSPEC 12.15.1 the APEC/ATOMDB, NEI, and SPEX versions can be
+// set to "latest" and then converted to a value by the XSPEC
+// initialization code.
+//
+// The "latest" string is converted to a version by
+//
+// - checking for $HEADAS/spectral/modelData/latest.txt file
+//
+// - if not present, use a hard-coded value (for XSPEC 12.15.1 these
+//   values are different depending on if the XSPEC program or
+//   model libraries are in use).
+//
+// The "latest.txt" file is a text key-value file (with no apparent
+// error checking) with lines like
+//
+//     ATOMDB_VERSION: 3.1.3
+//     SPEX_VERSION: 3.0.8
+//     NEI_VERSION: 3.1.3
+//
+// Note that the file may not be present because, for instance, the
+// "XSPEC data" conda package has not been installed from the HEASOFT
+// conda channel.
+//
+// Note that these "versions" map to
+//
+//      FunctionUtility::atomdbVersion()
+//      FunctionUtility::neiVersion()
+//      FunctionUtility::spexVersion()
+//
+// and to the following "string model" keywords
+//
+//      APECROOT
+//      NEIAPECROOT
+//      SPEXROOT
+//
+// It appears that setting one of these will set the other, at least
+// for XSPEC 12.15.1.
+//
+// There does not appear to be any methods in FunctionUtility that
+// provide easy access to handling this (and, even if there were, they
+// would not be available to XSPEC libraries prior to 12.15.1), which
+// is why there's a lot of "DIY" code here that hopefully matches
+// XSPEC.
+//
+static void validateVersions()
+{
+
+  // Are any keywords set to "latest"?
+  //
+  bool foundLatest =
+    is_latest(FunctionUtility::atomdbVersion())
+    || is_latest(FunctionUtility::neiVersion())
+#ifdef XSPEC_12_15_0
+    || is_latest(FunctionUtility::spexVersion())
+#endif
+    ;
+  if (!foundLatest) {
+    return;
+  }
+
+  // Read in the versions from the latest file.
+  // There appears to be no validity check, and
+  // the lines are expected to be
+  //    <key>_VERSION: <version_str>
+  //
+  // modelDataPath is not 100% guaranteed to end with a path separator.
+  // Assume this is a UNIX-like OS.
+  //
+  std::string versionPath(FunctionUtility::modelDataPath());
+  if (not versionPath.ends_with("/")) {
+    versionPath += "/";
+  }
+  versionPath += "latest.txt";
+  std::map<std::string, std::string> versionMap;
+
+  std::ifstream versionFile(versionPath);
+  if (versionFile) {
+    const std::string suffix = "_VERSION:";
+    std::string lKey, lVersion;
+    while (versionFile >> lKey >> lVersion) {
+      if (lKey.ends_with(suffix)) {
+	const std::string lName = lKey.substr(0, lKey.size() - suffix.size());
+	versionMap[lName] = lVersion;
+      }
+    }
+  }
+
+  // It is not obvious what to use as the default value (if the above
+  // has no match) since this code supports multiple XSPEC versions.
+  // Use the defaults from XSPEC 12.15.1/HEADAS 6.36 which added
+  // support for the "latest.txt" file.
+  //
+  set_if_latest<FunctionUtility::atomdbVersion,
+                FunctionUtility::atomdbVersion>
+    (versionMap, "ATOMDB", "3.1.3");
+  set_if_latest<FunctionUtility::neiVersion,
+                FunctionUtility::neiVersion>
+    (versionMap, "NEI", "3.1.3");
+#ifdef XSPEC_12_15_0
+  set_if_latest<FunctionUtility::spexVersion,
+                FunctionUtility::spexVersion>
+    (versionMap, "SPEX", "3.08");
+#endif
+
+}
+
 
 // The XSPEC initialization used to be done lazily - that is, only
 // when the first routine from XSPEC was about to be called - but
@@ -106,6 +245,16 @@ static int _sherpa_init_xspec_library()
   FunctionUtility::setq0( 0.0 );
   FunctionUtility::setlambda0( 0.73 );
 
+  // Convert "latest" version numbers. Ideally this would only be done
+  // if XSPEC 12.15.1 or later were in use, but users can have a XSPEC
+  // 12.15.1 ~/.xspec/Xspec.init file - e.g. with lines like
+  //
+  //      ATOMDB_VERSION:  latest
+  //
+  // but still be building against XSPEC 12.15.0 (or earlier).
+  //
+  validateVersions();
+
   init = true;
   return EXIT_SUCCESS;
 
@@ -117,7 +266,13 @@ static PyObject* get_chatter( PyObject *self )
 }
 
 
-// TODO: we could send in an integer for the Z number (ie either name or number)
+// TODO:
+//   we could send in an integer for the Z number (ie either name
+//   or number) but that seems a bit excessive, as the user can
+//   get a dict of abundances keyed by the element name.
+//
+// See also: get_abund_from_table
+//
 static PyObject* get_abund( PyObject *self, PyObject *args )
 {
 
@@ -148,9 +303,70 @@ static PyObject* get_abund( PyObject *self, PyObject *args )
 
   // Was there an error?
   //
-  if( tmpStream.str().size() > 0 ) {
+  if( !tmpStream.str().empty() ) {
     return PyErr_Format( PyExc_TypeError, // TODO: change from TypeError to ValueError?
 			 (char*)"could not find element '%s'", element);
+  }
+
+  return (PyObject*) Py_BuildValue( (char*)"f", abundVal );
+
+}
+
+
+// See also: get_abund
+//
+// It is simpler to have separate routines rather than to try to deal
+// with the multiple options in one routine.
+//
+static PyObject* get_abund_from_table( PyObject *self, PyObject *args )
+{
+
+  // This requires both the table and element name.
+  //
+  char* table = NULL;
+  char* element = NULL;
+  if ( !PyArg_ParseTuple( args, (char*)"ss", &table, &element ) )
+    return NULL;
+
+  // Get the specific abundance. Unfortunately getAbundance reports an
+  // error to stderr when an invalid element is used, so we need to
+  // hide this. However it does throw an error if the table is unknown.
+  //
+  std::ostream* errStream = IosHolder::errHolder();
+  std::ostringstream tmpStream;
+  IosHolder::setStreams(IosHolder::inHolder(),
+			IosHolder::outHolder(),
+			&tmpStream);
+
+  float abundVal = 0.0;
+  try {
+    abundVal = FunctionUtility::getAbundance(string(table),
+					     string(element));
+  } catch (FunctionUtility::NoInitializer&) {
+
+    IosHolder::setStreams(IosHolder::inHolder(),
+			  IosHolder::outHolder(),
+			  errStream);
+
+    return PyErr_Format( PyExc_ValueError,
+			 "Unknown abundance table '%s'",
+			 table );
+  }
+
+  IosHolder::setStreams(IosHolder::inHolder(),
+			IosHolder::outHolder(),
+			errStream);
+
+  // Was there an error?
+  //
+  if( !tmpStream.str().empty() ) {
+    // No backwards compatibility to worry about, so use the sensible
+    // error type (ValueError rather than TypeError as used by
+    // get_abund).
+    //
+    return PyErr_Format( PyExc_ValueError,
+			 (char*)"could not find element '%s' in table '%s'",
+			 element, table );
   }
 
   return (PyObject*) Py_BuildValue( (char*)"f", abundVal );
@@ -202,8 +418,6 @@ static PyObject* set_chatter( PyObject *self, PyObject *args )
 
 // Based on xsFortran::FPSOLR
 //
-// TODO: add a version where we can send in an array of numbers
-//
 static PyObject* set_abund( PyObject *self, PyObject *args )
 {
 
@@ -215,6 +429,15 @@ static PyObject* set_abund( PyObject *self, PyObject *args )
   tableName = XSutility::lowerCase(tableName);
 
   if (tableName == "file") {
+    // Can not use this if no abundances have been loaded (otherwise
+    // XSPEC has been known to crash).
+    //
+    if (!FunctionUtility::abundChanged()) {
+      PyErr_SetString( PyExc_ValueError,
+		       (char*)"Abundances have not been read in from a file or array" );
+      return NULL;
+    }
+
     FunctionUtility::ABUND(tableName);
     Py_RETURN_NONE;
   }
@@ -224,7 +447,17 @@ static PyObject* set_abund( PyObject *self, PyObject *args )
     Py_RETURN_NONE;
   }
 
-  // If we've got here then try to read the data from a file
+  // If we've got here then try to read the data from a file. This
+  // could be done with a call to FunctionUtility::readNewAbundances()
+  // but
+  // - it doesn't seem to support reading a file with less then
+  //   NELEMS elements,
+  // - and if it did it's not clear how to handle the screen output
+  //   that (may) be created in that case.
+  //
+  // So we essentially repeat the readNewAbundaces code here, which
+  // has the advantage of not having to throw an error which we then
+  // have to catch.
   //
   const size_t nelems = FunctionUtility::NELEMS();
   std::vector<float> vals(nelems, 0);
@@ -258,9 +491,66 @@ static PyObject* set_abund( PyObject *self, PyObject *args )
 
   FunctionUtility::ABUND("file");
   FunctionUtility::abundanceVectors("file", vals);
+  FunctionUtility::abundChanged(true);
 
   Py_RETURN_NONE;
 
+}
+
+
+// Handle a vector of abundances. It must be the right size.
+// To match set_abund when given a file name we set the
+// abundances to "file". This means that a user can not
+// load up a set of abundances and *NOT* use them; they
+// would have to reset the abundance table after loading.
+//
+// It looks like we could label these vectors with any value,
+// such as "tbl1" or "aneb", rather than "file", which would
+// allow multiple tables to be loaded. However, that is for
+// later work to see if it is worthwhile (the XSPEC code doesn't
+// make it clear how "open" the namespace is here)
+//
+static PyObject* set_abund_vector( PyObject *self, PyObject *args )
+{
+  sherpa::astro::xspec::FloatArray vector;
+  if ( !PyArg_ParseTuple( args, (char*)"O&",
+			  (converter)sherpa::convert_to_contig_array< sherpa::astro::xspec::FloatArray >,
+			  &vector ) )
+    return NULL;
+
+  size_t nelem = FunctionUtility::NELEMS();
+  size_t nvector = static_cast<size_t>(vector.get_size());
+
+  // Rather than worry about what to do with either too many or too
+  // few values, just error out.
+  //
+  if ( nvector != nelem ) {
+    return PyErr_Format( PyExc_ValueError,
+			 (char*)"Array must contain %d elements, not %d",
+			 nelem, nvector );
+  }
+
+  std::vector<float> vals(nelem);
+  std::copy(&vector[0], &vector[0] + nelem, &vals[0]);
+
+  // Hide the screen output from this call.
+  //
+  std::ostream* outStream = IosHolder::outHolder();
+  std::ostringstream tmpStream;
+  IosHolder::setStreams(IosHolder::inHolder(),
+			&tmpStream,
+			IosHolder::errHolder());
+
+  FunctionUtility::ABUND("file");
+
+  IosHolder::setStreams(IosHolder::inHolder(),
+			outStream,
+			IosHolder::errHolder());
+
+  FunctionUtility::abundanceVectors("file", vals);
+  FunctionUtility::abundChanged(true);
+
+  Py_RETURN_NONE;
 }
 
 
@@ -319,8 +609,12 @@ static PyObject* set_cross( PyObject *self, PyObject *args )
 }
 
 
-// TODO: We could have a seperate "reset" command
-//
+static PyObject* clear_xset( PyObject *self )
+{
+  FunctionUtility::eraseModelStringDataBase();
+  Py_RETURN_NONE;
+}
+
 static PyObject* set_xset( PyObject *self, PyObject *args )
 {
 
@@ -330,6 +624,11 @@ static PyObject* set_xset( PyObject *self, PyObject *args )
   if ( !PyArg_ParseTuple( args, (char*)"ss", &str_name, &str_value ) )
     return NULL;
 
+  // Sending in INITIALIZE will reset the database but
+  // - users can now use the clear_xsxset() routine
+  // - using INITIALIZE for this has been marked as deprecated in
+  //   4.17.1
+  //
   string name = XSutility::upperCase(string(str_name));
   if (name == "INITIALIZE") {
     FunctionUtility::eraseModelStringDataBase();
@@ -345,13 +644,31 @@ static PyObject* get_xset( PyObject *self, PyObject *args  )
 
   char* str_name = NULL;
 
-  if ( !PyArg_ParseTuple( args, (char*)"s", &str_name ) )
+  if ( !PyArg_ParseTuple( args, (char*)"|s", &str_name ) )
     return NULL;
 
+  // If no argument is given then we return a dictionary
+  // of all items.
+  //
+  if ( str_name == NULL ) {
+
+    PyObject *d = PyDict_New();
+    for (const auto& item : FunctionUtility::modelStringDataBase()) {
+      PyObject *value = PyUnicode_FromString(item.second.c_str());
+      PyDict_SetItemString(d, item.first.c_str(), value);
+      Py_DECREF(value);
+    }
+
+    return d;
+  }
+
+  // Treat an unknown key as an error.
+  //
   static string value;
   value = FunctionUtility::getModelString(string(str_name));
   if (value == FunctionUtility::NOT_A_KEY()) {
-    value.erase();
+    PyErr_SetString( PyExc_KeyError, str_name );
+    return NULL;
   }
 
   return Py_BuildValue( (char*)"s", value.c_str() );
@@ -386,254 +703,348 @@ static PyMethodDef XSpecMethods[] = {
   NOARGSPEC(get_xschatter, get_chatter),
   FCTSPEC(set_xschatter, set_chatter),
   FCTSPEC(get_xsabund, get_abund),
+  FCTSPEC(get_xsabund_table, get_abund_from_table),
   FCTSPEC(get_xsabund_doc, get_abund_doc),
   FCTSPEC(set_xsabund, set_abund),
+  FCTSPEC(set_xsabund_vector, set_abund_vector),
   FCTSPEC(set_xscosmo, set_cosmo),
   NOARGSPEC(get_xscosmo, get_cosmo),
   NOARGSPEC(get_xsxsect, get_xspec_string<FunctionUtility::XSECT>),
 
   FCTSPEC(set_xsxsect, set_cross),
+  NOARGSPEC(clear_xsxset, clear_xset),
   FCTSPEC(set_xsxset, set_xset),
   FCTSPEC(get_xsxset, get_xset),
+
+  // The set commands are not wrapped yet as it's not clear how well
+  // the system handles these changes (e.g. it doesn't seem to update
+  // the stored abundances if you change one or both of the abundance
+  // settings). The cross-section file should also be accessible in a
+  // similar manner, but the XSPEC API does not provide access to this
+  // (at least for XSPEC 12.12.1).
+  //
+  // Also, abundPath is essentially managerPath, but we provide access
+  // to it as it could be changed (but not by any routine we currently
+  // provide access to).
+  //
+  NOARGSPEC(get_abundance_file, get_xspec_string<FunctionUtility::abundanceFile>),
+  NOARGSPEC(get_xspath_abundance, get_xspec_string<FunctionUtility::abundPath>),
+  // FCTSPEC(set_abundance_file, set_xspec_string<FunctionUtility::abundanceFile>),
+  // FCTSPEC(set_xspath_abundance, set_xspec_string<FunctionUtility::abundPath>),
+
   NOARGSPEC(get_xspath_manager, get_xspec_string<FunctionUtility::managerPath>),
   NOARGSPEC(get_xspath_model, get_xspec_string<FunctionUtility::modelDataPath>),
   FCTSPEC(set_xspath_manager, set_manager_data_path),
 
   // Start model definitions
 
-  XSPECMODELFCT_C_NORM(C_agauss, 3),               // XSagauss
-  XSPECMODELFCT_NORM(agnsed, 16),                  // XSagnsed
-  XSPECMODELFCT_NORM(agnslim, 15),                 // XSagnslim
-  XSPECMODELFCT_C_NORM(C_apec, 4),                 // XSapec
-  XSPECMODELFCT_C_NORM(C_bapec, 5),                // XSbapec
+  XSPECMODELFCT_C(C_agauss, 2),                    // XSagauss
+  XSPECMODELFCT(agnsed, 15),                       // XSagnsed
+  XSPECMODELFCT(agnslim, 14),                      // XSagnslim
+  XSPECMODELFCT_C(C_apec, 3),                      // XSapec
+  XSPECMODELFCT_C(C_bapec, 4),                     // XSbapec
 #ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_bcempow, 8),              // XSbcempow
-  XSPECMODELFCT_C_NORM(C_bcheb6, 12),              // XSbcheb6
-  XSPECMODELFCT_C_NORM(C_bcie, 6),                 // XSbcie
-  XSPECMODELFCT_C_NORM(C_bcoolflow, 7),            // XSbcoolflow
-  XSPECMODELFCT_C_NORM(C_bcph, 6),                 // XSbcph
-  XSPECMODELFCT_C_NORM(C_bequil, 5),               // XSbequil
-  XSPECMODELFCT_C_NORM(C_bexpcheb6, 12),           // XSbexpcheb6
-  XSPECMODELFCT_C_NORM(C_bgaussDem, 8),            // XSbgadem
-  XSPECMODELFCT_C_NORM(C_bgnei, 7),                // XSbgnei
-  XSPECMODELFCT_C_NORM(C_bnei, 6),                 // XSbnei
-  XSPECMODELFCT_C_NORM(C_bsnapec, 8),              // XSbsnapec
+  XSPECMODELFCT_C(C_bcempow, 7),                   // XSbcempow
+  XSPECMODELFCT_C(C_bcheb6, 11),                   // XSbcheb6
+  XSPECMODELFCT_C(C_bcie, 5),                      // XSbcie
+  XSPECMODELFCT_C(C_bcoolflow, 6),                 // XSbcoolflow
+  XSPECMODELFCT_C(C_bcph, 5),                      // XSbcph
+  XSPECMODELFCT_C(C_bequil, 4),                    // XSbequil
+  XSPECMODELFCT_C(C_bexpcheb6, 11),                // XSbexpcheb6
 #endif
-  XSPECMODELFCT_C_NORM(C_btapec, 6),               // XSbtapec
-  XSPECMODELFCT_NORM(xsblbd, 2),                   // XSbbody
-  XSPECMODELFCT_NORM(xsbbrd, 2),                   // XSbbodyrad
-  XSPECMODELFCT_C_NORM(C_xsbexrav, 10),            // XSbexrav
-  XSPECMODELFCT_C_NORM(C_xsbexriv, 12),            // XSbexriv
-  XSPECMODELFCT_C_NORM(C_brokenPowerLaw, 4),       // XSbknpower
-  XSPECMODELFCT_C_NORM(C_broken2PowerLaw, 6),      // XSbkn2pow
-  XSPECMODELFCT_NORM(xsbmc, 4),                    // XSbmc
-#ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_bnpshock, 8),             // XSbnpshock
-  XSPECMODELFCT_C_NORM(C_bpshock, 7),              // XSbpshock
+#ifdef XSPEC_12_15_1
+  XSPECMODELFCT_C(C_bFeKbetafromFourLorentzians, 1), // XSbfekblor
+  XSPECMODELFCT_C(C_bFeKfromSevenLorentzians, 1),  // XSbfeklor
 #endif
-  XSPECMODELFCT_NORM(xsbrms, 2),                   // XSbremss
-  XSPECMODELFCT_C_NORM(C_brnei, 7),                // XSbrnei
 #ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_bsedov, 7),               // XSbsedov
+  XSPECMODELFCT_C(C_bgaussDem, 7),                 // XSbgadem
+  XSPECMODELFCT_C(C_bgnei, 6),                     // XSbgnei
+  XSPECMODELFCT_C(C_bnei, 5),                      // XSbnei
+  XSPECMODELFCT_C(C_bsnapec, 7),                   // XSbsnapec
 #endif
-  XSPECMODELFCT_C_NORM(C_bvapec, 17),              // XSbvapec
+  XSPECMODELFCT_C(C_btapec, 5),                    // XSbtapec
+  XSPECMODELFCT(xsblbd, 1),                        // XSbbody
+  XSPECMODELFCT(xsbbrd, 1),                        // XSbbodyrad
+  XSPECMODELFCT_C(C_xsbexrav, 9),                  // XSbexrav
+  XSPECMODELFCT_C(C_xsbexriv, 11),                 // XSbexriv
+  XSPECMODELFCT_C(C_brokenPowerLaw, 3),            // XSbknpower
+  XSPECMODELFCT_C(C_broken2PowerLaw, 5),           // XSbkn2pow
+  XSPECMODELFCT(xsbmc, 3),                         // XSbmc
 #ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_bvcempow, 21),            // XSbvcempow
-  XSPECMODELFCT_C_NORM(C_bvcheb6, 25),             // XSbvcheb6
-  XSPECMODELFCT_C_NORM(C_bvcie, 18),               // XSbvcie
-  XSPECMODELFCT_C_NORM(C_bvcoolflow, 20),          // XSbvcoolflow
-  XSPECMODELFCT_C_NORM(C_bvcph, 19),               // XSbvcph
-  XSPECMODELFCT_C_NORM(C_bvequil, 16),             // XSbvequil
-  XSPECMODELFCT_C_NORM(C_bvexpcheb6, 25),          // XSbvexpcheb6
-  XSPECMODELFCT_C_NORM(C_bvgaussDem, 21),          // XSbvgadem
-  XSPECMODELFCT_C_NORM(C_bvgnei, 19),              // XSbvgnei
-  XSPECMODELFCT_C_NORM(C_bvnei, 18),               // XSbvnei
-  XSPECMODELFCT_C_NORM(C_bvnpshock, 20),           // XSbvnpshock
-  XSPECMODELFCT_C_NORM(C_bvpshock, 19),            // XSbvpshock
+  XSPECMODELFCT_C(C_bnpshock, 7),                  // XSbnpshock
+  XSPECMODELFCT_C(C_bpshock, 6),                   // XSbpshock
 #endif
-  XSPECMODELFCT_C_NORM(C_bvrnei, 19),              // XSbvrnei
+  XSPECMODELFCT(xsbrms, 1),                        // XSbremss
+  XSPECMODELFCT_C(C_brnei, 6),                     // XSbrnei
 #ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_bvsedov, 19),             // XSbvsedov
+  XSPECMODELFCT_C(C_bsedov, 6),                    // XSbsedov
 #endif
-  XSPECMODELFCT_C_NORM(C_bvtapec, 18),             // XSbvtapec
-  XSPECMODELFCT_C_NORM(C_bvvapec, 34),             // XSbvvapec
+  XSPECMODELFCT_C(C_bvapec, 16),                   // XSbvapec
 #ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_bvvcie, 35),              // XSbvvcie
-  XSPECMODELFCT_C_NORM(C_bvvgaussDem, 37),         // XSbvvgadem
-  XSPECMODELFCT_C_NORM(C_bvvgnei, 36),             // XSbvvgnei
-  XSPECMODELFCT_C_NORM(C_bvvnei, 35),              // XSbvvnei
-  XSPECMODELFCT_C_NORM(C_bvvnpshock, 37),          // XSbvvnpshock
-  XSPECMODELFCT_C_NORM(C_bvvpshock, 36),           // XSbvvpshock
+  XSPECMODELFCT_C(C_bvcempow, 20),                 // XSbvcempow
+  XSPECMODELFCT_C(C_bvcheb6, 24),                  // XSbvcheb6
+  XSPECMODELFCT_C(C_bvcie, 17),                    // XSbvcie
+  XSPECMODELFCT_C(C_bvcoolflow, 19),               // XSbvcoolflow
+  XSPECMODELFCT_C(C_bvcph, 18),                    // XSbvcph
+  XSPECMODELFCT_C(C_bvequil, 15),                  // XSbvequil
+  XSPECMODELFCT_C(C_bvexpcheb6, 24),               // XSbvexpcheb6
+  XSPECMODELFCT_C(C_bvgaussDem, 20),               // XSbvgadem
+  XSPECMODELFCT_C(C_bvgnei, 18),                   // XSbvgnei
+  XSPECMODELFCT_C(C_bvnei, 17),                    // XSbvnei
+  XSPECMODELFCT_C(C_bvnpshock, 19),                // XSbvnpshock
+  XSPECMODELFCT_C(C_bvpshock, 18),                 // XSbvpshock
 #endif
-  XSPECMODELFCT_C_NORM(C_bvvrnei, 36),             // XSbvvrnei
+  XSPECMODELFCT_C(C_bvrnei, 18),                   // XSbvrnei
 #ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_bvvsedov, 36),            // XSbvvsedov
+  XSPECMODELFCT_C(C_bvsedov, 18),                  // XSbvsedov
 #endif
-  XSPECMODELFCT_C_NORM(C_bvvtapec, 35),            // XSbvvtapec
+  XSPECMODELFCT_C(C_bvtapec, 17),                  // XSbvtapec
+  XSPECMODELFCT_C(C_bvvapec, 33),                  // XSbvvapec
 #ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_bvvwDem, 38),             // XSbvvwdem
-  XSPECMODELFCT_C_NORM(C_bvwDem, 22),              // XSbvwdem
-  XSPECMODELFCT_C_NORM(C_bwDem, 9),                // XSbwdem
+  XSPECMODELFCT_C(C_bvvcie, 34),                   // XSbvvcie
+  XSPECMODELFCT_C(C_bvvgaussDem, 36),              // XSbvvgadem
+  XSPECMODELFCT_C(C_bvvgnei, 35),                  // XSbvvgnei
+  XSPECMODELFCT_C(C_bvvnei, 34),                   // XSbvvnei
+  XSPECMODELFCT_C(C_bvvnpshock, 36),               // XSbvvnpshock
+  XSPECMODELFCT_C(C_bvvpshock, 35),                // XSbvvpshock
 #endif
-  XSPECMODELFCT_C_NORM(C_c6mekl, 11),              // XSc6mekl
-  XSPECMODELFCT_C_NORM(C_c6pmekl, 11),             // XSc6pmekl
-  XSPECMODELFCT_C_NORM(C_c6pvmkl, 24),             // XSc6pvmkl
-  XSPECMODELFCT_C_NORM(C_c6vmekl, 24),             // XSc6vmekl
-  XSPECMODELFCT_C_NORM(C_carbatm, 4),              // XScarbatm
+  XSPECMODELFCT_C(C_bvvrnei, 35),                  // XSbvvrnei
 #ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_cemMekal, 7),             // XScemekl
-  XSPECMODELFCT_C_NORM(C_cempow, 7),               // XScempow
+  XSPECMODELFCT_C(C_bvvsedov, 35),                 // XSbvvsedov
+#endif
+  XSPECMODELFCT_C(C_bvvtapec, 34),                 // XSbvvtapec
+#ifdef XSPEC_12_14_0
+  XSPECMODELFCT_C(C_bvvwDem, 37),                  // XSbvvwdem
+  XSPECMODELFCT_C(C_bvwDem, 21),                   // XSbvwdem
+  XSPECMODELFCT_C(C_bwDem, 8),                     // XSbwdem
+#endif
+  XSPECMODELFCT_C(C_c6mekl, 10),                   // XSc6mekl
+  XSPECMODELFCT_C(C_c6pmekl, 10),                  // XSc6pmekl
+  XSPECMODELFCT_C(C_c6pvmkl, 23),                  // XSc6pvmkl
+  XSPECMODELFCT_C(C_c6vmekl, 23),                  // XSc6vmekl
+  XSPECMODELFCT_C(C_carbatm, 3),                   // XScarbatm
+#ifdef XSPEC_12_14_0
+  XSPECMODELFCT_C(C_cemMekal, 6),                  // XScemekl
 #else
-  XSPECMODELFCT_NORM(cemekl, 7),                   // XScemekl
+  XSPECMODELFCT(cemekl, 6),                        // XScemekl
 #endif
-  XSPECMODELFCT_C_NORM(C_cemVMekal, 20),           // XScevmkl
-  XSPECMODELFCT_C_NORM(C_xscflw, 6),               // XScflow
 #ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_cheb6, 11),               // XScheb6
-  XSPECMODELFCT_C_NORM(C_cie, 5),                  // XScie
+  XSPECMODELFCT_C(C_cempow, 6),                    // XScempow
 #endif
-  XSPECMODELFCT_NORM(compbb, 4),                   // XScompbb
-  XSPECMODELFCT_C_NORM(xscompmag, 9),              // XScompmag
-  XSPECMODELFCT_NORM(compls, 3),                   // XScompLS
-  XSPECMODELFCT_C_NORM(C_xscompps, 20),            // XScompPS
-  XSPECMODELFCT_NORM(compst, 3),                   // XScompST
-  XSPECMODELFCT_C_NORM(xscomptb, 7),               // XScomptb
-  XSPECMODELFCT_C_NORM(C_xscompth, 21),            // XScompth
-  XSPECMODELFCT_NORM(xstitg, 6),                   // XScompTT
+  XSPECMODELFCT_C(C_cemVMekal, 19),                // XScevmkl
+  XSPECMODELFCT_C(C_xscflw, 5),                    // XScflow
 #ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_coolflow, 6),             // XScoolflow
+  XSPECMODELFCT_C(C_cheb6, 10),                    // XScheb6
+  XSPECMODELFCT_C(C_cie, 4),                       // XScie
 #endif
-  XSPECMODELFCT_C_NORM(C_cph, 5),                  // XScph
-  XSPECMODELFCT_C_NORM(C_cplinear, 21),            // XScplinear
-  XSPECMODELFCT_C_NORM(C_cutoffPowerLaw, 3),       // XScutoffpl
-  XSPECMODELFCT_NORM(disk, 4),                     // XSdisk
-  XSPECMODELFCT_NORM(diskir, 9),                   // XSdiskir
-  XSPECMODELFCT_NORM(xsdskb, 2),                   // XSdiskbb
-  XSPECMODELFCT_C_NORM(C_diskline, 6),             // XSdiskline
-  XSPECMODELFCT_NORM(diskm, 5),                    // XSdiskm
-  XSPECMODELFCT_NORM(disko, 5),                    // XSdisko
-  XSPECMODELFCT_NORM(diskpbb, 3),                  // XSdiskpbb
-  XSPECMODELFCT_NORM(xsdiskpn, 3),                 // XSdiskpn
+  XSPECMODELFCT(compbb, 3),                        // XScompbb
+  XSPECMODELFCT_C(xscompmag, 8),                   // XScompmag
+  XSPECMODELFCT(compls, 2),                        // XScompLS
+  XSPECMODELFCT_C(C_xscompps, 19),                 // XScompPS
+  XSPECMODELFCT(compst, 2),                        // XScompST
+  XSPECMODELFCT_C(xscomptb, 6),                    // XScomptb
+  XSPECMODELFCT_C(C_xscompth, 20),                 // XScompth
+  XSPECMODELFCT(xstitg, 5),                        // XScompTT
 #ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_eebremss, 4),             // XSeebremss
+  XSPECMODELFCT_C(C_coolflow, 5),                  // XScoolflow
 #endif
-  XSPECMODELFCT_NORM(eplogpar, 3),                 // XSeplogpar
-  XSPECMODELFCT_C_NORM(C_xseqpair, 21),            // XSeqpair
-  XSPECMODELFCT_C_NORM(C_xseqth, 21),              // XSeqtherm
-  XSPECMODELFCT_C_NORM(C_equil, 4),                // XSequil
-  XSPECMODELFCT_NORM(xsxpdec, 2),                  // XSexpdec
+  XSPECMODELFCT_C(C_cph, 4),                       // XScph
+  XSPECMODELFCT_C(C_cplinear, 20),                 // XScplinear
+  XSPECMODELFCT_C(C_cutoffPowerLaw, 2),            // XScutoffpl
+  XSPECMODELFCT(disk, 3),                          // XSdisk
+  XSPECMODELFCT(diskir, 8),                        // XSdiskir
+  XSPECMODELFCT(xsdskb, 1),                        // XSdiskbb
+  XSPECMODELFCT_C(C_diskline, 5),                  // XSdiskline
+  XSPECMODELFCT(diskm, 4),                         // XSdiskm
+  XSPECMODELFCT(disko, 4),                         // XSdisko
+  XSPECMODELFCT(diskpbb, 2),                       // XSdiskpbb
+  XSPECMODELFCT(xsdiskpn, 2),                      // XSdiskpn
 #ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_expcheb6, 11),            // XSexpcheb6
+  XSPECMODELFCT_C(C_eebremss, 3),                  // XSeebremss
 #endif
-  XSPECMODELFCT_NORM(ezdiskbb, 2),                 // XSezdiskbb
-  XSPECMODELFCT_C_NORM(C_gaussianLine, 3),         // XSgaussian
-  XSPECMODELFCT_C_NORM(C_gaussDem, 7),             // XSgadem
-  XSPECMODELFCT_C_NORM(C_gnei, 6),                 // XSgnei
-  XSPECMODELFCT_NORM(grad, 7),                     // XSgrad
-  XSPECMODELFCT_C_NORM(xsgrbcomp, 10),             // XSgrbcomp
-  XSPECMODELFCT_C_NORM(xsgrbjet, 14),              // XSgrbjet
-  XSPECMODELFCT_NORM(xsgrbm, 4),                   // XSgrbm
-  XSPECMODELFCT_C_NORM(C_hatm, 4),                 // XShatm
-  XSPECMODELFCT_NORM(jet, 16),                     // XSjet
-  XSPECMODELFCT_C_NORM(C_kerrbb, 10),              // XSkerrbb
-  XSPECMODELFCT_C_NORM(C_kerrd, 8),                // XSkerrd
-  XSPECMODELFCT_C_NORM(C_spin, 10),                // XSkerrdisk
+  XSPECMODELFCT(eplogpar, 2),                      // XSeplogpar
+  XSPECMODELFCT_C(C_xseqpair, 20),                 // XSeqpair
+  XSPECMODELFCT_C(C_xseqth, 20),                   // XSeqtherm
+  XSPECMODELFCT_C(C_equil, 3),                     // XSequil
+  XSPECMODELFCT(xsxpdec, 1),                       // XSexpdec
+#ifdef XSPEC_12_14_0
+  XSPECMODELFCT_C(C_expcheb6, 10),                 // XSexpcheb6
+#endif
+  XSPECMODELFCT(ezdiskbb, 1),                      // XSezdiskbb
+#ifdef XSPEC_12_15_1
+  XSPECMODELFCT_C(C_FeKbetafromFourLorentzians, 0), // XSfekblor
+#endif
+#ifdef XSPEC_12_15_0
+  XSPECMODELFCT_C(C_FeKfromSevenLorentzians, 0),   // XSfeklor
+#endif
+  XSPECMODELFCT_C(C_gaussianLine, 2),              // XSgaussian
+  XSPECMODELFCT_C(C_gaussDem, 6),                  // XSgadem
+  XSPECMODELFCT_C(C_gnei, 5),                      // XSgnei
+  XSPECMODELFCT(grad, 6),                          // XSgrad
+  XSPECMODELFCT_C(xsgrbcomp, 9),                   // XSgrbcomp
+  XSPECMODELFCT_C(xsgrbjet, 13),                   // XSgrbjet
+  XSPECMODELFCT(xsgrbm, 3),                        // XSgrbm
+  XSPECMODELFCT_C(C_hatm, 3),                      // XShatm
+  XSPECMODELFCT(jet, 15),                          // XSjet
+  XSPECMODELFCT_C(C_kerrbb, 9),                    // XSkerrbb
+  XSPECMODELFCT_C(C_kerrd, 7),                     // XSkerrd
+#ifdef XSPEC_12_15_1
+  XSPECMODELFCT(dospin, 9),                        // XSkerrdisk
+#else
+  XSPECMODELFCT_C(C_spin, 9),                      // XSkerrdisk
+#endif
 
   XSPECMODELFCT_CON_F77(kyconv, 12),               // XSkyconv
 
-  XSPECMODELFCT_NORM(kyrline, 12),                 // XSkyrline
-  XSPECMODELFCT_C_NORM(C_laor, 6),                 // XSlaor
-  XSPECMODELFCT_C_NORM(C_laor2, 8),                // XSlaor2
-  XSPECMODELFCT_C_NORM(C_logpar, 4),               // XSlogpar
-  XSPECMODELFCT_C_NORM(C_lorentzianLine, 3),       // XSlorentz
-  XSPECMODELFCT_C_NORM(C_meka, 5),                 // XSmeka
-  XSPECMODELFCT_C_NORM(C_mekal, 6),                // XSmekal
-  XSPECMODELFCT_C_NORM(C_xsmkcf, 6),               // XSmkcflow
-  XSPECMODELFCT_C_NORM(C_nei, 5),                  // XSnei
-  XSPECMODELFCT_C_NORM(C_nlapec, 4),               // XSnlapec
-  XSPECMODELFCT_C_NORM(C_npshock, 7),              // XSnpshock
-  XSPECMODELFCT_NORM(nsa, 5),                      // XSnsa
-  XSPECMODELFCT_NORM(nsagrav, 4),                  // XSnsagrav
-  XSPECMODELFCT_NORM(nsatmos, 5),                  // XSnsatmos
-  XSPECMODELFCT_C_NORM(C_nsmax, 4),                // XSnsmax
-  XSPECMODELFCT_C_NORM(C_nsmaxg, 6),               // XSnsmaxg
-  XSPECMODELFCT_C_NORM(C_nsx, 6),                  // XSnsx
-  XSPECMODELFCT_C_NORM(C_xsnteea, 16),             // XSnteea
-  XSPECMODELFCT_C_NORM(C_nthcomp, 6),              // XSnthComp
-  XSPECMODELFCT_NORM(optxagn, 14),                 // XSoptxagn
-  XSPECMODELFCT_NORM(optxagnf, 12),                // XSoptxagnf
-  XSPECMODELFCT_NORM(xspegp, 4),                   // XSpegpwrlw
-  XSPECMODELFCT_NORM(pexmon, 8),                   // XSpexmon
-  XSPECMODELFCT_C_NORM(C_xspexrav, 8),             // XSpexrav
-  XSPECMODELFCT_C_NORM(C_xspexriv, 10),            // XSpexriv
-  XSPECMODELFCT_NORM(xsp1tr, 11),                  // XSplcabs
-  XSPECMODELFCT_C_NORM(C_powerLaw, 2),             // XSpowerlaw
-  XSPECMODELFCT_NORM(xsposm, 1),                   // XSposm
-  XSPECMODELFCT_C_NORM(C_pshock, 6),               // XSpshock
-  XSPECMODELFCT_NORM(qsosed, 7),                   // XSqsosed
-  XSPECMODELFCT_C_NORM(C_raysmith, 4),             // XSraymond
-  XSPECMODELFCT_NORM(xredge, 3),                   // XSredge
-  XSPECMODELFCT_NORM(xsrefsch, 14),                // XSrefsch
-  XSPECMODELFCT_C_NORM(C_rnei, 6),                 // XSrnei
-  XSPECMODELFCT_C_NORM(C_sedov, 6),                // XSsedov
-  XSPECMODELFCT_C_NORM(C_sirf, 10),                // XSsirf
-  XSPECMODELFCT_C_NORM(slimbbmodel, 10),           // XSslimbh
-  XSPECMODELFCT_C_NORM(C_snapec, 7),               // XSsnapec
-  XSPECMODELFCT_NORM(srcut, 3),                    // XSsrcut
-  XSPECMODELFCT_NORM(sresc, 3),                    // XSsresc
-  XSPECMODELFCT_NORM(ssa, 3),                      // XSssa
-  XSPECMODELFCT_NORM(xsstep, 3),                   // XSstep
-  XSPECMODELFCT_C_NORM(C_tapec, 5),                // XStapec
-  XSPECMODELFCT_C_NORM(C_vapec, 16),               // XSvapec
-  XSPECMODELFCT_NORM(xsbrmv, 3),                   // XSvbremss
-#ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_vcempow, 20),             // XSvcempow
-  XSPECMODELFCT_C_NORM(C_vcheb6, 24),              // XSvcheb6
-  XSPECMODELFCT_C_NORM(C_vcie, 17),                // XSvcie
-  XSPECMODELFCT_C_NORM(C_vcoolflow, 19),           // XSvcoolflow
+  XSPECMODELFCT(kyrline, 11),                      // XSkyrline
+  XSPECMODELFCT_C(C_laor, 5),                      // XSlaor
+  XSPECMODELFCT_C(C_laor2, 7),                     // XSlaor2
+  XSPECMODELFCT_C(C_logpar, 3),                    // XSlogpar
+  XSPECMODELFCT_C(C_lorentzianLine, 2),            // XSlorentz
+  XSPECMODELFCT_C(C_meka, 4),                      // XSmeka
+  XSPECMODELFCT_C(C_mekal, 5),                     // XSmekal
+  XSPECMODELFCT_C(C_xsmkcf, 5),                    // XSmkcflow
+  XSPECMODELFCT_C(C_nei, 4),                       // XSnei
+  XSPECMODELFCT_C(C_nlapec, 3),                    // XSnlapec
+  XSPECMODELFCT_C(C_npshock, 6),                   // XSnpshock
+  XSPECMODELFCT(nsa, 4),                           // XSnsa
+  XSPECMODELFCT(nsagrav, 3),                       // XSnsagrav
+  XSPECMODELFCT(nsatmos, 4),                       // XSnsatmos
+  XSPECMODELFCT_C(C_nsmax, 3),                     // XSnsmax
+  XSPECMODELFCT_C(C_nsmaxg, 5),                    // XSnsmaxg
+  XSPECMODELFCT_C(C_nsx, 5),                       // XSnsx
+  XSPECMODELFCT_C(C_xsnteea, 15),                  // XSnteea
+#ifdef XSPEC_12_15_1
+  XSPECMODELFCT(donthcomp, 5),                     // XSnthComp
+#else
+  XSPECMODELFCT_C(C_nthcomp, 5),                   // XSnthComp
 #endif
-  XSPECMODELFCT_C_NORM(C_vcph, 18),                // XSvcph
-#ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_vexpcheb6, 24),           // XSvexpcheb6
+  XSPECMODELFCT(optxagn, 13),                      // XSoptxagn
+  XSPECMODELFCT(optxagnf, 11),                     // XSoptxagnf
+  XSPECMODELFCT(xspegp, 3),                        // XSpegpwrlw
+  XSPECMODELFCT(pexmon, 7),                        // XSpexmon
+  XSPECMODELFCT_C(C_xspexrav, 7),                  // XSpexrav
+  XSPECMODELFCT_C(C_xspexriv, 9),                  // XSpexriv
+  XSPECMODELFCT(xsp1tr, 10),                       // XSplcabs
+  XSPECMODELFCT_C(C_powerLaw, 1),                  // XSpowerlaw
+  XSPECMODELFCT(xsposm, 0),                        // XSposm
+  XSPECMODELFCT_C(C_pshock, 5),                    // XSpshock
+  XSPECMODELFCT(qsosed, 6),                        // XSqsosed
+  XSPECMODELFCT_C(C_raysmith, 3),                  // XSraymond
+  XSPECMODELFCT(xredge, 2),                        // XSredge
+  XSPECMODELFCT(xsrefsch, 13),                     // XSrefsch
+
+#ifdef XSPEC_12_15_0
+  XSPECMODELFCT_CON(C_rgsExtendedSource, 2),       // XSrgsext
 #endif
-  XSPECMODELFCT_C_NORM(C_vequil, 15),              // XSvequil
-  XSPECMODELFCT_C_NORM(C_vgaussDem, 20),           // XSvgadem
-  XSPECMODELFCT_C_NORM(C_vgnei, 18),               // XSvgnei
-  XSPECMODELFCT_C_NORM(C_vmeka, 18),               // XSvmeka
-  XSPECMODELFCT_C_NORM(C_vmekal, 19),              // XSvmekal
-  XSPECMODELFCT_C_NORM(C_xsvmcf, 19),              // XSvmcflow
-  XSPECMODELFCT_C_NORM(C_vnei, 17),                // XSvnei
-  XSPECMODELFCT_C_NORM(C_vnpshock, 19),            // XSvnpshock
-  XSPECMODELFCT_C_NORM(C_voigtLine, 4),            // XSvoigt
-  XSPECMODELFCT_C_NORM(C_vpshock, 18),             // XSvpshock
-  XSPECMODELFCT_C_NORM(C_vraysmith, 15),           // XSvraymond
-  XSPECMODELFCT_C_NORM(C_vrnei, 18),               // XSvrnei
-  XSPECMODELFCT_C_NORM(C_vsedov, 18),              // XSvsedov
-  XSPECMODELFCT_C_NORM(C_vtapec, 17),              // XSvtapec
-  XSPECMODELFCT_C_NORM(C_vvapec, 33),              // XSvvapec
-#ifdef XSPEC_12_14_0
-  XSPECMODELFCT_C_NORM(C_vvcie, 34),               // XSvvcie
-  XSPECMODELFCT_C_NORM(C_vvgaussDem, 36),          // XSvvgadem
+#ifdef XSPEC_12_15_0
+  XSPECMODELFCT_CON(C_rgsxsrc, 1),                 // XSrgsxsrc
+#else
+  XSPECMODELFCT_CON_F77(rgsxsrc, 1),               // XSrgsxsrc
 #endif
-  XSPECMODELFCT_C_NORM(C_vvgnei, 35),              // XSvvgnei
-  XSPECMODELFCT_C_NORM(C_vvnei, 34),               // XSvvnei
-  XSPECMODELFCT_C_NORM(C_vvnpshock, 36),           // XSvvnpshock
-  XSPECMODELFCT_C_NORM(C_vvpshock, 35),            // XSvvpshock
-  XSPECMODELFCT_C_NORM(C_vvrnei, 35),              // XSvvrnei
-  XSPECMODELFCT_C_NORM(C_vvsedov, 35),             // XSvvsedov
-  XSPECMODELFCT_C_NORM(C_vvtapec, 34),             // XSvvtapec
-  XSPECMODELFCT_C_NORM(C_vvwDem, 37),              // XSvvwdem
-  XSPECMODELFCT_C_NORM(C_vwDem, 21),               // XSvwdem
-  XSPECMODELFCT_C_NORM(C_wDem, 8),                 // XSwdem
-  XSPECMODELFCT_C_NORM(C_zagauss, 4),              // XSzagauss
-  XSPECMODELFCT_NORM(xszbod, 3),                   // XSzbbody
-  XSPECMODELFCT_C_NORM(C_zBrokenPowerLaw, 5),      // XSzbknpower
-  XSPECMODELFCT_NORM(xszbrm, 3),                   // XSzbremss
-  XSPECMODELFCT_C_NORM(C_zcutoffPowerLaw, 4),      // XSzcutoffpl
-  XSPECMODELFCT_C_NORM(C_xszgau, 4),               // XSzgauss
-  XSPECMODELFCT_C_NORM(C_zkerrbb, 10),             // XSzkerrbb
-  XSPECMODELFCT_C_NORM(C_zLogpar, 5),              // XSzlogpar
-  XSPECMODELFCT_C_NORM(C_zpowerLaw, 3),            // XSzpowerlw
+
+#ifdef XSPEC_12_15_1
+  XSPECMODELFCT_C(C_rsapec, 5),                    // XSrsapec
+  XSPECMODELFCT_C(C_rsgaussianLine, 3),            // XSrsgaussian
+  XSPECMODELFCT_C(C_rsrnei, 7),                    // XSrsrnei
+  XSPECMODELFCT_C(C_rsvapec, 17),                  // XSrsvapec
+  XSPECMODELFCT_C(C_rsvrnei, 19),                  // XSrsvrnei
+  XSPECMODELFCT_C(C_rsvvapec, 34),                 // XSrsvvapec
+  XSPECMODELFCT_C(C_rsvvrnei, 36),                 // XSrsvvrnei
+#endif
+  XSPECMODELFCT_C(C_rnei, 5),                      // XSrnei
+  XSPECMODELFCT_C(C_sedov, 5),                     // XSsedov
+  XSPECMODELFCT_C(C_sirf, 9),                      // XSsirf
+  XSPECMODELFCT_C(slimbbmodel, 9),                 // XSslimbh
+  XSPECMODELFCT_C(C_snapec, 6),                    // XSsnapec
+  XSPECMODELFCT(srcut, 2),                         // XSsrcut
+  XSPECMODELFCT(sresc, 2),                         // XSsresc
+  XSPECMODELFCT(ssa, 2),                           // XSssa
+#ifdef XSPEC_12_14_1
+  XSPECMODELFCT(sssed, 14),                        // XSsssed
+#endif
+  XSPECMODELFCT(xsstep, 2),                        // XSstep
+  XSPECMODELFCT_C(C_tapec, 4),                     // XStapec
+#ifdef XSPEC_12_14_1
+  XSPECMODELFCT_C(C_vagauss, 2),                   // XSvagauss
+#endif
+  XSPECMODELFCT_C(C_vapec, 15),                    // XSvapec
+  XSPECMODELFCT(xsbrmv, 2),                        // XSvbremss
+#ifdef XSPEC_12_14_0
+  XSPECMODELFCT_C(C_vcempow, 19),                  // XSvcempow
+  XSPECMODELFCT_C(C_vcheb6, 23),                   // XSvcheb6
+  XSPECMODELFCT_C(C_vcie, 16),                     // XSvcie
+  XSPECMODELFCT_C(C_vcoolflow, 18),                // XSvcoolflow
+#endif
+  XSPECMODELFCT_C(C_vcph, 17),                     // XSvcph
+#ifdef XSPEC_12_14_0
+  XSPECMODELFCT_C(C_vexpcheb6, 23),                // XSvexpcheb6
+#endif
+  XSPECMODELFCT_C(C_vequil, 14),                   // XSvequil
+  XSPECMODELFCT_C(C_vgaussDem, 19),                // XSvgadem
+#ifdef XSPEC_12_14_1
+  XSPECMODELFCT_C(C_vgaussianLine, 2),             // XSvgaussian
+#endif
+  XSPECMODELFCT_C(C_vgnei, 17),                    // XSvgnei
+#ifdef XSPEC_12_15_0
+  XSPECMODELFCT_C(C_vlorentzianLine, 2),           // XSvlorentz
+#endif
+  XSPECMODELFCT_C(C_vmeka, 17),                    // XSvmeka
+  XSPECMODELFCT_C(C_vmekal, 18),                   // XSvmekal
+  XSPECMODELFCT_C(C_xsvmcf, 18),                   // XSvmcflow
+  XSPECMODELFCT_C(C_vnei, 16),                     // XSvnei
+  XSPECMODELFCT_C(C_vnpshock, 18),                 // XSvnpshock
+  XSPECMODELFCT_C(C_voigtLine, 3),                 // XSvoigt
+  XSPECMODELFCT_C(C_vpshock, 17),                  // XSvpshock
+  XSPECMODELFCT_C(C_vraysmith, 14),                // XSvraymond
+  XSPECMODELFCT_C(C_vrnei, 17),                    // XSvrnei
+  XSPECMODELFCT_C(C_vsedov, 17),                   // XSvsedov
+  XSPECMODELFCT_C(C_vtapec, 16),                   // XSvtapec
+  XSPECMODELFCT_C(C_vvapec, 32),                   // XSvvapec
+#ifdef XSPEC_12_14_0
+  XSPECMODELFCT_C(C_vvcie, 33),                    // XSvvcie
+  XSPECMODELFCT_C(C_vvgaussDem, 35),               // XSvvgadem
+#endif
+  XSPECMODELFCT_C(C_vvgnei, 34),                   // XSvvgnei
+  XSPECMODELFCT_C(C_vvnei, 33),                    // XSvvnei
+  XSPECMODELFCT_C(C_vvnpshock, 35),                // XSvvnpshock
+#ifdef XSPEC_12_15_0
+  XSPECMODELFCT_C(C_vvoigtLine, 3),                // XSvvoigt
+#endif
+  XSPECMODELFCT_C(C_vvpshock, 34),                 // XSvvpshock
+  XSPECMODELFCT_C(C_vvrnei, 34),                   // XSvvrnei
+  XSPECMODELFCT_C(C_vvsedov, 34),                  // XSvvsedov
+  XSPECMODELFCT_C(C_vvtapec, 33),                  // XSvvtapec
+  XSPECMODELFCT_C(C_vvwDem, 36),                   // XSvvwdem
+  XSPECMODELFCT_C(C_vwDem, 20),                    // XSvwdem
+  XSPECMODELFCT_C(C_wDem, 7),                      // XSwdem
+  XSPECMODELFCT_C(C_zagauss, 3),                   // XSzagauss
+  XSPECMODELFCT(xszbod, 2),                        // XSzbbody
+#ifdef XSPEC_12_15_1
+  XSPECMODELFCT_C(C_zbFeKbetafromFourLorentzians, 2), // XSzbfekblor
+  XSPECMODELFCT_C(C_zbFeKfromSevenLorentzians, 2), // XSzbfeklor
+#endif
+  XSPECMODELFCT_C(C_zBrokenPowerLaw, 4),           // XSzbknpower
+  XSPECMODELFCT(xszbrm, 2),                        // XSzbremss
+  XSPECMODELFCT_C(C_zcutoffPowerLaw, 3),           // XSzcutoffpl
+#ifdef XSPEC_12_15_1
+  XSPECMODELFCT_C(C_zFeKbetafromFourLorentzians, 1), // XSzfekblor
+#endif
+#ifdef XSPEC_12_15_0
+  XSPECMODELFCT_C(C_zFeKfromSevenLorentzians, 1),  // XSzfeklor
+#endif
+  XSPECMODELFCT_C(C_xszgau, 3),                    // XSzgauss
+  XSPECMODELFCT_C(C_zkerrbb, 9),                   // XSzkerrbb
+  XSPECMODELFCT_C(C_zLogpar, 4),                   // XSzlogpar
+#ifdef XSPEC_12_15_0
+  XSPECMODELFCT_C(C_zlorentzianLine, 3),           // XSzlorentz
+#endif
+  XSPECMODELFCT_C(C_zpowerLaw, 2),                 // XSzpowerlw
+#ifdef XSPEC_12_15_0
+  XSPECMODELFCT_C(C_zvlorentzianLine, 3),          // XSzvlorentz
+  XSPECMODELFCT_C(C_zvoigtLine, 4),                // XSzvoigt
+  XSPECMODELFCT_C(C_zvvoigtLine, 4),               // XSzvvoigt
+#endif
 
   XSPECMODELFCT_C(C_xsabsori, 6),                  // XSabsori
   XSPECMODELFCT_C(C_acisabs, 8),                   // XSacisabs
@@ -648,26 +1059,24 @@ static PyMethodDef XSpecMethods[] = {
   XSPECMODELFCT(xsphei, 3),                        // XSheilin
   XSPECMODELFCT(xshecu, 2),                        // XShighecut
   XSPECMODELFCT(xshrfl, 8),                        // XShrefl
-#ifdef XSPEC_12_12_1
   XSPECMODELFCT_DBL(ismabs, 31),                   // XSismabs
   XSPECMODELFCT_DBL(ismdust, 3),                   // XSismdust
-#else
-  XSPECMODELFCT(ismabs, 31),                       // XSismabs
-  XSPECMODELFCT(ismdust, 3),                       // XSismdust
-#endif
   XSPECMODELFCT_C(C_logconst, 1),                  // XSlogconst
   XSPECMODELFCT_C(C_log10con, 1),                  // XSlog10con
+#ifdef XSPEC_12_15_0
+  XSPECMODELFCT_C(C_lorentzianAbsorptionLine, 3),  // XSlorabs
+#endif
   XSPECMODELFCT(xslyman, 4),                       // XSlyman
   XSPECMODELFCT(xsntch, 3),                        // XSnotch
-#ifdef XSPEC_12_12_1
   XSPECMODELFCT_DBL(olivineabs, 2),                // XSolivineabs
-#else
-  XSPECMODELFCT(olivineabs, 2),                    // XSolivineabs
-#endif
   XSPECMODELFCT(xsabsp, 2),                        // XSpcfabs
   XSPECMODELFCT(xsphab, 1),                        // XSphabs
   XSPECMODELFCT(xsplab, 2),                        // XSplabs
+#ifdef XSPEC_12_15_1
+  XSPECMODELFCT(xspwab, 3),                        // XSpwab
+#else
   XSPECMODELFCT_C(C_xspwab, 3),                    // XSpwab
+#endif
   XSPECMODELFCT(xscred, 1),                        // XSredden
   XSPECMODELFCT(xssmdg, 4),                        // XSsmedge
   XSPECMODELFCT_C(C_superExpCutoff, 2),            // XSspexpcut
@@ -683,7 +1092,17 @@ static PyMethodDef XSpecMethods[] = {
   XSPECMODELFCT_C(C_tbrel, 42),                    // XSTBrel
   XSPECMODELFCT(xsred, 1),                         // XSuvred
   XSPECMODELFCT(xsabsv, 18),                       // XSvarabs
+#ifdef XSPEC_12_14_1
+  XSPECMODELFCT_C(C_vgaussianAbsorptionLine, 3),   // XSvgabs
+#endif
+#ifdef XSPEC_12_15_0
+  XSPECMODELFCT_C(C_vlorentzianAbsorptionLine, 3), // XSvlorabs
+  XSPECMODELFCT_C(C_voigtAbsorptionLine, 4),       // XSvoigtabs
+#endif
   XSPECMODELFCT(xsvphb, 18),                       // XSvphabs
+#ifdef XSPEC_12_15_0
+  XSPECMODELFCT_C(C_vvoigtAbsorptionLine, 4),      // XSvvoigtabs
+#endif
   XSPECMODELFCT(xsabsw, 1),                        // XSwabs
   XSPECMODELFCT(xswnab, 2),                        // XSwndabs
   XSPECMODELFCT(xsxirf, 13),                       // XSxion
@@ -691,26 +1110,48 @@ static PyMethodDef XSpecMethods[] = {
   XSPECMODELFCT_C(xszbabs, 4),                     // XSzbabs
   XSPECMODELFCT(mszdst, 4),                        // XSzdust
   XSPECMODELFCT(xszedg, 3),                        // XSzedge
+#ifdef XSPEC_12_14_1
+  XSPECMODELFCT_C(C_zgaussianAbsorptionLine, 4),   // XSzgabs
+#endif
   XSPECMODELFCT(xszhcu, 3),                        // XSzhighect
   XSPECMODELFCT(zigm, 3),                          // XSzigm
+#ifdef XSPEC_12_15_0
+  XSPECMODELFCT_C(C_zlorentzianAbsorptionLine, 4), // XSzlorabs
+#endif
   XSPECMODELFCT(xszabp, 3),                        // XSzpcfabs
   XSPECMODELFCT(xszphb, 2),                        // XSzphabs
+#ifdef XSPEC_12_15_0
+  XSPECMODELFCT_C(C_zvlorentzianAbsorptionLine, 4), // XSzvlorabs
+  XSPECMODELFCT_C(C_zvoigtAbsorptionLine, 5),      // XSzvoigtabs
+  XSPECMODELFCT_C(C_zvvoigtAbsorptionLine, 5),     // XSzvvoigtabs
+#endif
   XSPECMODELFCT(zxipab, 5),                        // XSzxipab
   XSPECMODELFCT_C(C_zxipcf, 4),                    // XSzxipcf
   XSPECMODELFCT(xszcrd, 2),                        // XSzredden
   XSPECMODELFCT(msldst, 4),                        // XSzsmdust
   XSPECMODELFCT_C(C_ztbabs, 2),                    // XSzTBabs
+
+#ifdef XSPEC_12_14_1
+  XSPECMODELFCT_C(C_zvagauss, 3),                  // XSzvagauss
+#endif
+
   XSPECMODELFCT(xszvab, 19),                       // XSzvarabs
   XSPECMODELFCT(xszvfe, 5),                        // XSzvfeabs
+#ifdef XSPEC_12_14_1
+  XSPECMODELFCT_C(C_zvgaussianAbsorptionLine, 4),  // XSzvgabs
+#endif
+
+#ifdef XSPEC_12_14_1
+  XSPECMODELFCT_C(C_zvgaussianLine, 3),            // XSzvgaussian
+#endif
+
   XSPECMODELFCT(xszvph, 19),                       // XSzvphabs
   XSPECMODELFCT(xszabs, 2),                        // XSzwabs
   XSPECMODELFCT(xszwnb, 3),                        // XSzwndabs
 
   XSPECMODELFCT_CON(C_cflux, 3),                   // XScflux
   XSPECMODELFCT_CON(C_clumin, 4),                  // XSclumin
-#ifdef XSPEC_12_13_0
   XSPECMODELFCT_CON(C_cglumin, 4),                 // XScglumin
-#endif
   XSPECMODELFCT_CON(C_cpflux, 3),                  // XScpflux
   XSPECMODELFCT_CON(C_gsmooth, 2),                 // XSgsmooth
   XSPECMODELFCT_CON(C_ireflct, 7),                 // XSireflect
@@ -722,7 +1163,6 @@ static PyMethodDef XSpecMethods[] = {
   XSPECMODELFCT_CON(C_rdblur, 4),                  // XSrdblur
   XSPECMODELFCT_CON(C_reflct, 5),                  // XSreflect
   XSPECMODELFCT_CON(C_rfxconv, 5),                 // XSrfxconv
-  XSPECMODELFCT_CON_F77(rgsxsrc, 1),               // XSrgsxsrc
   XSPECMODELFCT_CON(C_simpl, 3),                   // XSsimpl
   XSPECMODELFCT_CON_F77(thcompf, 4),               // XSthcomp
   XSPECMODELFCT_CON(C_vashift, 1),                 // XSvashift
@@ -731,7 +1171,7 @@ static PyMethodDef XSpecMethods[] = {
   XSPECMODELFCT_CON(C_zashift, 1),                 // XSzashift
   XSPECMODELFCT_CON(C_zmshift, 1),                 // XSzmshift
 
-  XSPECMODELFCT_C_NORM(beckerwolff, 13),           // XSbwcycl
+  XSPECMODELFCT_C(beckerwolff, 12),                // XSbwcycl
 
   // End model definitions
 

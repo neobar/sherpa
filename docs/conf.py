@@ -31,8 +31,6 @@ from sphinx_astropy.conf.v1 import intersphinx_mapping, default_role
 import sphinx_rtd_theme
 
 
-# Based on http://read-the-docs.readthedocs.io/en/latest/faq.html#i-get-import-errors-on-libraries-that-depend-on-c-modules
-#
 from unittest.mock import MagicMock as BaseMock
 
 
@@ -41,7 +39,7 @@ on_rtd = os.environ.get('READTHEDOCS', None) == 'True'
 runtime_dir = os.path.split(os.getcwd())[1]
 
 
-# I found this somewhere (probably the rtd link given above). I was
+# I found this somewhere. I was
 # hoping it would support building with Python 2.7 but it doesn't seem
 # to. I have left it in for now, even though Python 2.7 is no longer
 # supported, in case it is being used somewhere.
@@ -59,14 +57,17 @@ class XSPECMock(Mock):
         "Presumably XSPEC will never reach this"
         return "999.999.999"
 
-for mod_name in [
-                 'sherpa.image.DS9',
-                ]:
-    sys.modules[mod_name] = Mock()
+class DS9Mock(Mock):
+    """What do we need to mock DS9?"""
+
+    class DS9Win:
+        def __init__(self, template, doOpen):
+            pass
 
 # Specialized mocks
 #
 sys.modules['sherpa.astro.xspec._xspec'] = XSPECMock()
+sys.modules['sherpa.image.DS9'] = DS9Mock()
 
 # If extensions (or modules to document with autodoc) are in another directory,
 # add these directories to sys.path here. If the directory is relative to the
@@ -125,11 +126,7 @@ extensions = [
     'sphinx.ext.viewcode',
     'sphinx.ext.todo',
     'matplotlib.sphinxext.plot_directive',
-    # Use napoleon over numpydoc for now since it stops a large number
-    # of warning messages (about missing links) that I don't have time
-    # to investigate.
-    'sphinx.ext.napoleon',
-    # 'numpydoc.numpydoc',
+    'numpydoc.numpydoc',
     'sphinx.ext.intersphinx',
     'sphinx_astropy.ext.intersphinx_toggle',
     'sphinx_astropy.ext.edit_on_github',
@@ -142,6 +139,10 @@ extensions = [
 # of servers
 # but adding to the astropy list.
 intersphinx_mapping['bokeh'] = ('https://docs.bokeh.org/en/latest/', None)
+# Arviz uses xarray data structures. We don't need a link to Arviz itself, but we do need one to xarray.
+# intersphinx_mapping['arviz'] = ('https://python.arviz.org/en/latest/', None)
+intersphinx_mapping['xarray'] = ('https://xarray.pydata.org/en/latest/', None)
+intersphinx_mapping['optimagic'] = ('https://optimagic.readthedocs.io/en/latest/', None)
 
 # Settings for matplotlib sphinx extension
 plot_html_show_source_link = False
@@ -254,6 +255,7 @@ nbsphinx_prolog = r"""
 napoleon_google_docstring = False
 
 autosummary_generate = True
+numpydoc_class_members_toctree = False
 
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ['_templates']
@@ -601,7 +603,7 @@ def setup(app):
     #
     # Guessing at rebuild and types arguments.
     #
-    githash = sherpa._version.get_versions()['full-revisionid']
+    githash = sherpa._version.git_revision
     if githash.endswith('.dirty'):
         githash = githash[:-6]
 

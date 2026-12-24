@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2010, 2015 - 2024
+#  Copyright (C) 2010, 2015-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -20,8 +20,8 @@
 
 """Support for XSPEC models.
 
-Sherpa supports versions 12.14.0, 12.13.1, 12.13.0, 12.12.1, and
-12.12.0 of XSPEC [1]_, and can be built against the model library or
+Sherpa supports versions 12.15.1, 12.15.0, 12.14.1, 12.14.0, 12.13.1, and
+12.13.0 of XSPEC [1]_, and can be built against the model library or
 the full application.  There is no guarantee of support for older or
 newer versions of XSPEC.
 
@@ -31,7 +31,7 @@ XSPEC version - including patch level - the module is using::
 
    >>> from sherpa.astro import xspec
    >>> xspec.get_xsversion()
-   '12.14.0b'
+   '12.14.1d'
 
 Initializing XSPEC
 ------------------
@@ -101,12 +101,13 @@ References
 
 """
 
+from __future__ import annotations
 
 from contextlib import suppress
 import logging
+from pathlib import Path
 import string
-import tempfile
-from typing import Any, Optional, Union
+from typing import Any, overload
 import warnings
 
 import numpy as np
@@ -126,9 +127,30 @@ from sherpa.utils.numeric_types import SherpaFloat
 from .utils import ModelMeta, version_at_least, equal_or_greater_than
 from . import _xspec  # type: ignore
 
+# The documentation tests can leave the XSPEC library in an unexpected
+# state, causing problems for other test runs. There are also tests
+# such as "what is the version" or "what is the default abundance
+# table" which change over time. So just skip these tests.
+#
+__doctest_skip__ = ['*']
 
 info = logging.getLogger(__name__).info
 warning = logging.getLogger(__name__).warning
+
+# Store information useful to re-create the XSPEC state. This could be
+# a structured type (e.g. a dataclass), but it's not clear how we want
+# this to evolve, so leave as a dict.
+#
+# The idea is that we do not always want to rely on the XSPEC model
+# library - since it doesn't always let you ask "what has the user
+# set", with the interface currently available to Sherpa - so we
+# record these settings manually.
+#
+xsstate: dict[str, Any] = {
+    "abundances": None,
+    "paths": {},
+}
+
 
 # Python wrappers around the exported functions from _xspec. This
 # provides a more-accurate function signature to the user, makes
@@ -136,12 +158,20 @@ warning = logging.getLogger(__name__).warning
 # when the compiled code has not been compiled (e.g. for a Sphinx
 # documentation run).
 #
-def get_xsabund(element: Optional[str] = None) -> Union[str, float]:
+@overload
+def get_xsabund(element: None = None) -> str:
+    ...
+
+@overload
+def get_xsabund(element: str) -> float:
+    ...
+
+def get_xsabund(element: str | None = None) -> str | float:
     """Return the X-Spec abundance setting or elemental abundance.
 
     Parameters
     ----------
-    element : str, optional
+    element : str or None, optional
        When not given, the abundance table name is returned.
        If a string, then it must be an element name from:
        'H', 'He', 'Li', 'Be', 'B', 'C', 'N', 'O', 'F', 'Ne',
@@ -165,8 +195,8 @@ def get_xsabund(element: Optional[str] = None) -> Union[str, float]:
     Examples
     --------
 
-    Return the current abundance setting, which in this case
-    is 'angr', the default value for X-Spec:
+    Return the current abundance setting, which in this case is
+    'angr', the default value for X-Spec:
 
     >>> get_xsabund()
     'angr'
@@ -176,11 +206,23 @@ def get_xsabund(element: Optional[str] = None) -> Union[str, float]:
     >>> get_xsabund('He')
     0.09769999980926514
 
-    The `set_xsabund` function has been used to read in the
-    abundances from a file, so the routine now returns the
-    string 'file':
+    The `set_xsabund` function has been used to read in the abundances
+    from a file, so the routine now returns the string 'file':
 
     >>> set_xsabund('abund.dat')
+    >>> get_xsabund()
+    'file'
+
+    Use the Lodders 2003 abundances but replace the Oxygen abundance
+    value with 0. In this case the abundance table is labelled as
+    'file':
+
+    >>> set_xsabund("lodd")
+    >>> get_xsabund()
+    'lodd'
+    >>> tbl = get_xsabundances()
+    >>> tbl['O'] = 0
+    >>> set_xsabundances(tbl)
     >>> get_xsabund()
     'file'
 
@@ -192,16 +234,25 @@ def get_xsabund(element: Optional[str] = None) -> Union[str, float]:
     return _xspec.get_xsabund(element)
 
 
-def get_xsabundances() -> dict[str, float]:
+def get_xsabundances(table: str | None = None) -> dict[str, float]:
     """Return the abundance settings used by X-Spec.
 
+    .. versionchanged:: 4.17.1
+       The optional table argument was added.
+
     .. versionadded:: 4.17.0
+
+    Parameters
+    ----------
+    table : optional
+        The table to use. Leave as None to use the selected abundance
+        table.
 
     Returns
     -------
     abundances : dict
-        The current set of abundances. The keys are the element names
-        (e.g. 'Fe') and the values are the abundances.
+        The keys are the element names (e.g. 'Fe') and the values are
+        the abundances.
 
     See Also
     --------
@@ -213,13 +264,20 @@ def get_xsabundances() -> dict[str, float]:
     >>> get_xsabundances()
     {'H': 1.0, 'He': ...}
 
+    >>> set_xsabund("angr")
+    >>> get_xsabundances()["Cu"]
+    1.619999956403717e-08
+    >>> get_xsabundances("felc")["Cu"]
+    0.0
+
     """
 
-    return {name: _xspec.get_xsabund(name)
+    tbl = get_xsabund() if table is None else table
+    return {name: _xspec.get_xsabund_table(tbl, name)
             for name in get_xselements().keys()}
 
 
-def get_xsabund_doc(name: Optional[str] = None) -> str:
+def get_xsabund_doc(name: str | None = None) -> str:
     """Return the documentation for the abundance table.
 
     Parameters
@@ -251,11 +309,6 @@ def get_xsabund_doc(name: Optional[str] = None) -> str:
     return _xspec.get_xsabund_doc(aname).strip()
 
 
-# The current interface to the XSPEC model library makes this awkward
-# to write. Once the interface switches to using the FunctionUtility
-# interface this code will be a lot simpler internally, without
-# changing the API.
-#
 def set_xsabundances(abundances: dict[str, float]) -> None:
     """Set the abundances used by X-Spec.
 
@@ -298,22 +351,8 @@ def set_xsabundances(abundances: dict[str, float]) -> None:
 
         out[z - 1] = abund
 
-    # Write them to a file and then load them.
-    #
-    # This should set delete_on_close=False but that
-    # requires Python 3.12.
-    #
-    with tempfile.NamedTemporaryFile(encoding="ascii", mode="w",
-                                     delete=False) as fh:
-        for elem in out:
-            fh.write(f"{elem}\n")
-
-        # Make sure data is written to disk. Could this just
-        # be fh.flush() and avoid closing the file?
-        #
-        fh.close()
-
-        set_xsabund(fh.name)
+    _xspec.set_xsabund_vector(out)
+    xsstate["abundances"] = get_xsabundances()
 
 
 # This function is not added to __all__ as it is very specialized.
@@ -356,6 +395,38 @@ def get_xselements() -> dict[str, int]:
         out[elem] = idx
 
     return out
+
+
+# This function is not added to __all__ as it is very specialized.
+#
+def get_xsabundances_path() -> Path:
+    """Return the path to the abundances file used by X-Spec.
+
+    This file is used by X-Spec to determine the different
+    abundance-table settings used by set_xsabund and get_xsabund.
+
+    .. versionadded:: 4.17.1
+
+    Returns
+    -------
+    path : pathlib.Path
+        The full path to the abundances file.
+
+    See Also
+    --------
+    get_xsabund, set_xsabund
+
+    Examples
+    --------
+
+    >>> get_xsabundances_path()
+    PosixPath('.../spectral/manager/abundances.dat')
+
+    """
+
+    out = Path(_xspec.get_xspath_abundance())
+    out /= Path(_xspec.get_abundance_file())
+    return out.resolve()
 
 
 def get_xschatter() -> int:
@@ -420,7 +491,7 @@ def get_xsversion() -> str:
     --------
 
     >>> get_xsversion()
-    '12.11.0m'
+    '12.14.0k'
     """
 
     return _xspec.get_xsversion()
@@ -443,7 +514,7 @@ def get_xsxsect() -> str:
     --------
 
     >>> get_xsxsect()
-    'bcmc'
+    'vern'
     """
 
     return _xspec.get_xsxsect()
@@ -470,23 +541,25 @@ def set_xsabund(abundance: str) -> None:
     -----
     The pre-defined abundance tables are:
 
-     - 'angr', from [2]_
-     - 'aspl', from [3]_
-     - 'feld', from [4]_, except for elements not listed which
+     - 'aneb', from [2]_
+     - 'angr', from [3]_
+     - 'aspl', from [4]_
+     - 'felc', from [5]_ (coronal)
+     - 'feld', from [6]_, except for elements not listed which
        are given 'grsa' abundances
-     - 'aneb', from [5]_
-     - 'grsa', from [6]_
-     - 'wilm', from [7]_, except for elements not listed which
-       are given zero abundance
+     - 'grsa', from [7]_
      - 'lodd', from [8]_
      - 'lpgp', from [9]_ (photospheric)
      - 'lpgs', from [9]_ (proto-solar)
+     - 'wilm', from [10]_, except for elements not listed which
+       are given zero abundance
 
     The values for these tables are given at [1]_.
 
-    Data files should be in ASCII format, containing a single
-    numeric (floating-point) column of the abundance values,
-    relative to Hydrogen.
+    Data files should be in ASCII format, containing a single numeric
+    (floating-point) column of the abundance values, relative to
+    Hydrogen. The `set_xsabundances` is an alternative approach to
+    setting the abundances without having to create a text file.
 
     The screen output of this function is controlled by the
     X-Spec chatter setting (`set_xschatter`).
@@ -498,27 +571,27 @@ def set_xsabund(abundance: str) -> None:
            compiled version used by Sherpa; use `get_xsversion` to
            check.
 
-    .. [2] Anders E. & Grevesse N. (1989, Geochimica et
-           Cosmochimica Acta 53, 197)
-           https://adsabs.harvard.edu/abs/1989GeCoA..53..197A
-
-    .. [3] Asplund M., Grevesse N., Sauval A.J. & Scott P.
-           (2009, ARAA, 47, 481)
-           https://adsabs.harvard.edu/abs/2009ARA%26A..47..481A
-
-    .. [4] Feldman U.(1992, Physica Scripta 46, 202)
-           https://adsabs.harvard.edu/abs/1992PhyS...46..202F
-
-    .. [5] Anders E. & Ebihara (1982, Geochimica et Cosmochimica
+    .. [2] Anders E. & Ebihara (1982, Geochimica et Cosmochimica
            Acta 46, 2363)
            https://adsabs.harvard.edu/abs/1982GeCoA..46.2363A
 
-    .. [6] Grevesse, N. & Sauval, A.J. (1998, Space Science
+    .. [3] Anders E. & Grevesse N. (1989, Geochimica et
+           Cosmochimica Acta 53, 197)
+           https://adsabs.harvard.edu/abs/1989GeCoA..53..197A
+
+    .. [4] Asplund M., Grevesse N., Sauval A.J. & Scott P.
+           (2009, ARAA, 47, 481)
+           https://adsabs.harvard.edu/abs/2009ARA%26A..47..481A
+
+    .. [5] Feldman, U., Mandelbaum, P., Seely, J.L., Doschek, G.A., Gursky H.
+           (1992, ApJSS, 81, 387)
+
+    .. [6] Feldman U.(1992, Physica Scripta 46, 202)
+           https://adsabs.harvard.edu/abs/1992PhyS...46..202F
+
+    .. [7] Grevesse, N. & Sauval, A.J. (1998, Space Science
            Reviews 85, 161)
            https://adsabs.harvard.edu/abs/1998SSRv...85..161G
-
-    .. [7] Wilms, Allen & McCray (2000, ApJ 542, 914)
-           https://adsabs.harvard.edu/abs/2000ApJ...542..914W
 
     .. [8] Lodders, K (2003, ApJ 591, 1220)
            https://adsabs.harvard.edu/abs/2003ApJ...591.1220L
@@ -526,6 +599,9 @@ def set_xsabund(abundance: str) -> None:
     .. [9] Lodders K., Palme H., Gail H.P., Landolt-Börnstein,
            New Series, vol VI/4B, pp 560–630 (2009)
            https://ui.adsabs.harvard.edu/abs/2009LanB...4B..712L/abstract
+
+    .. [10] Wilms, Allen & McCray (2000, ApJ 542, 914)
+            https://adsabs.harvard.edu/abs/2000ApJ...542..914W
 
     Examples
     --------
@@ -539,6 +615,13 @@ def set_xsabund(abundance: str) -> None:
     """
 
     _xspec.set_xsabund(abundance)
+
+    # Ensure the abundances state setting is created or deleted.
+    #
+    if get_xsabund() == "file":
+        xsstate["abundances"] = get_xsabundances()
+    else:
+        xsstate["abundances"] = None
 
 
 def set_xschatter(level: int) -> None:
@@ -678,35 +761,71 @@ def set_xsxsect(name: str) -> None:
     _xspec.set_xsxsect(name)
 
 
-# Wrap the XSET function in Python, so that we can keep a record of
-# the strings the user sent as specific XSPEC model strings (if any) during
-# the session.  Only store if setting was successful.
-# See:
-# https://heasarc.gsfc.nasa.gov/docs/xanadu/xspec/manual/XSxset.html
-modelstrings = {}
+def clear_xsxset() -> None:
+    """Remove all existing X-Spec model settings.
 
-# Store any path changes
-xspecpaths = {}
+    .. versionadded:: 4.17.1
+
+    See Also
+    --------
+    get_xsxset, set_xsxset
+
+    Examples
+    --------
+
+    >>> set_xsxset("POW_EMIN", "0.5")
+    >>> get_xsxset()["POW_EMIN"]
+    '0.5'
+    >>> clear_xsxset()
+    >>> get_xsxset()
+    {}
+
+    """
+    return _xspec.clear_xsxset()
 
 
+@overload
+def get_xsxset(name: None = None) -> dict[str, str]:
+    ...
+
+@overload
 def get_xsxset(name: str) -> str:
-    """Return the X-Spec model setting.
+    ...
+
+def get_xsxset(name: str | None = None) -> str | dict[str, str]:
+    """Return the X-Spec model setting or settings.
+
+    .. versionchanged:: 4.19.0
+       The model settings now include the "APECROOT", "NEIAPECROOT",
+       and "SPEXROOT" keywords when XSPEC 12.15.1 is used.
+
+    .. versionchanged:: 4.17.1
+       This routine can now be called with no argument, which means
+       that a dictionary containing all the settings is returned.
+       Asking for an unset keyword now raises a KeyError rather than
+       returning the empty string.
 
     Parameters
     ----------
-    name : str
+    name : str or None, optional
        The name of the setting (converted to upper case before being
        sent to X-Spec). There is no check that the name is valid.
 
     Returns
     -------
-    val : str
-       Returns the value set by a previous call to `set_xsxset` or the
-       empty string, if the value has not been previously set.
+    val : str or dict
+       When name is set, returns the value set by a previous call to
+       `set_xsxset`. When name is not set a dictionary of all the
+       settings is returned.
+
+    Raises
+    ------
+    KeyError
+       When the name passed is not set in X-Spec.
 
     See Also
     --------
-    set_xsxset
+    clear_xsxset, set_xsxset
 
     Notes
     -----
@@ -722,9 +841,14 @@ def get_xsxset(name: str) -> str:
     >>> get_xsxset("pow_emin")
     '0.5'
 
+    >>> get_xsxset()
+    {'POW_EMIN': '0.5'}
+
     """
-    name = name.upper()
-    return _xspec.get_xsxset(name)
+    if name is None:
+        return _xspec.get_xsxset()
+
+    return _xspec.get_xsxset(name.upper())
 
 
 def set_xsxset(name: str, value: str) -> None:
@@ -741,12 +865,14 @@ def set_xsxset(name: str, value: str) -> None:
        The name of the setting. It is converted to upper case before
        being used. There is no check that the name is valid.
     value : str
-       The new value of the setting. It must be given as a string.
+       The new value of the setting. It must be given as a string.  If
+       it is the empty string then the name is removed from the model
+       settings.
 
     See Also
     --------
-    get_xsxset, get_xsversion, set_xsabund, set_xschatter, set_xscosmo,
-    set_xsxsect
+    clear_xsxset, get_xsxset, get_xsversion, set_xsabund, set_xschatter,
+    set_xscosmo, set_xsxsect
 
     Notes
     -----
@@ -758,6 +884,10 @@ def set_xsxset(name: str, value: str) -> None:
 
     The model settings are stored so that they can be included in the
     output of `sherpa.astro.ui.save_all`.
+
+    Setting the name argument to "INITIALIZE" will clear the settings,
+    but this is deprecated and the `clear_xsxset` routine must be used
+    instead.
 
     References
     ----------
@@ -778,10 +908,7 @@ def set_xsxset(name: str, value: str) -> None:
     >>> set_xsxset('POW_EMAX', '2.0')
 
     """
-    name = name.upper()
-    _xspec.set_xsxset(name, value)
-    if get_xsxset(name) != "":
-        modelstrings[name] = get_xsxset(name)
+    _xspec.set_xsxset(name.upper(), value)
 
 
 def get_xspath_manager() -> str:
@@ -801,7 +928,7 @@ def get_xspath_manager() -> str:
     --------
 
     >>> get_xspath_manager()
-    '/usr/local/heasoft-6.22/x86_64-unknown-linux-gnu-libc2.24/../spectral/manager'
+    '.../spectral/manager'
     """
 
     return _xspec.get_xspath_manager()
@@ -824,7 +951,7 @@ def get_xspath_model() -> str:
     --------
 
     >>> get_xspath_model()
-    '/usr/local/heasoft-6.22/x86_64-unknown-linux-gnu-libc2.24/../spectral/modelData'
+    '.../spectral/modelData/'
     """
 
     return _xspec.get_xspath_model()
@@ -840,7 +967,7 @@ def set_xspath_manager(path: str) -> None:
 
     See Also
     --------
-    get_xspath_manager : Return the path to the files describing the XSPEC models.
+    get_xspath_manager
 
     Examples
     --------
@@ -853,7 +980,7 @@ def set_xspath_manager(path: str) -> None:
         raise IOError("Unable to set the XSPEC manager path "
                       f"to '{path}'")
 
-    xspecpaths['manager'] = path
+    xsstate["paths"]["manager"] = path
 
 
 # Provide XSPEC module state as a dictionary.  The "cosmo" state is
@@ -888,17 +1015,26 @@ def get_xsstate() -> dict[str, Any]:
     set_xsstate
     """
 
-    # Do not return the internal dictionary but a copy of it.
+    abundances = xsstate["abundances"]
+    if abundances is not None:
+        abundances = abundances.copy()
+
     return {"abund": get_xsabund(),
+            "abundances": abundances,
             "chatter": get_xschatter(),
             "cosmo": get_xscosmo(),
             "xsect": get_xsxsect(),
-            "modelstrings": modelstrings.copy(),
-            "paths": xspecpaths.copy()}
+            "modelstrings": get_xsxset(),
+            "paths": xsstate["paths"].copy()
+            }
 
 
 def set_xsstate(state: dict[str, Any]) -> None:
     """Restore the state of the XSPEC module.
+
+    .. versionchanged:: 4.17.1
+       The input state no-longer requires all the keys to be
+       present.
 
     Parameters
     ----------
@@ -906,54 +1042,74 @@ def set_xsstate(state: dict[str, Any]) -> None:
         The current settings for the XSPEC module. This is expected to
         match the return value of ``get_xsstate``, and so uses the
         keys: 'abund', 'chatter', 'cosmo', 'xsect', 'modelstrings',
-        and 'paths'.
+        'abundances', and 'paths'. If a keyword is missing
+        then that setting will not be changed.
 
     See Also
     --------
     get_xsstate, set_xsabund, set_xschatter, set_xscosmo, set_xsxsect,
     set_xsxset
 
-    Notes
-    -----
-    The state of the XSPEC module will only be changed if all
-    the required keys in the dictionary are present. All keys apart
-    from 'paths' are required.
     """
 
-    if type(state) == dict and \
-       'abund' in state and \
-       'chatter' in state and \
-       'cosmo' in state and \
-       'xsect' in state and \
-       'modelstrings' in state:
-
-        h0, q0, l0 = state["cosmo"]
-
-        set_xsabund(state["abund"])
-        set_xschatter(state["chatter"])
-        set_xscosmo(h0, q0, l0)
-        set_xsxsect(state["xsect"])
-        for name in state["modelstrings"].keys():
-            set_xsxset(name, state["modelstrings"][name])
-
-        # This is optional to support re-loading state information
-        # from a version of XSPEC which did not provide the path
-        # information.
-        #
+    # As the input argument has changed over time, allow each setting
+    # to be optional. However, we assume that, if given, the value is
+    # of the correct type (such as a dictionary, three-element tuple,
+    # or string).
+    #
+    with suppress(KeyError):
         try:
-            managerpath = state['paths']['manager']
-        except KeyError:
-            managerpath = None
+            set_xschatter(state["chatter"])
+        except TypeError:
+            # Assume state is not a dictionary, so return.
+            return
 
-        if managerpath is not None:
-            set_xspath_manager(managerpath)
+    # If a manually-set up table has been loaded then we use that
+    # (this is given by the "abundances" value being set), otherwise
+    # we use the abundance table (the "abund" value).
+    #
+    abundances = state.get("abundances", None)
+    if abundances is None:
+        with suppress(KeyError):
+            set_xsabund(state["abund"])
+
+    else:
+        # This is expected to be a dict of abundance names and values.
+        set_xsabundances(abundances)
+
+    with suppress(KeyError):
+        set_xsxsect(state["xsect"])
+
+    with suppress(KeyError):
+        h0, q0, l0 = state["cosmo"]
+        set_xscosmo(h0, q0, l0)
+
+    # We clear out the XSET settings if modelstrings is present, even
+    # if it is empty (since that means there are no keys).
+    #
+    with suppress(KeyError):
+        # Assume it is a dictionary.
+        modelstrings = state["modelstrings"]
+        clear_xsxset()
+        for name, value in modelstrings.items():
+            set_xsxset(name, value)
+
+    paths = state.get("paths", {})
+    with suppress(KeyError):
+        set_xspath_manager(paths["manager"])
 
 
-def read_xstable_model(modelname, filename, etable=False):
+def read_xstable_model(modelname: str,
+                       filename: Path | str,
+                       etable: bool = False
+                       ) -> XSTableModel:
     """Create a XSPEC table model.
 
     XSPEC additive (atable, [1]_), multiplicative (mtable, [2]_), and
     exponential (etable, [3]_) table models are supported.
+
+    .. versionchanged:: 4.17.1
+       The filename argument can now be sent a Path object.
 
     .. versionchanged:: 4.16.0
        Parameters with negative DELTA values are now made frozen, to
@@ -971,7 +1127,7 @@ def read_xstable_model(modelname, filename, etable=False):
     ----------
     modelname : str
        The identifier for this model component.
-    filename : str
+    filename : str or Path
        The name of the FITS file containing the data, which should
        match the XSPEC table model definition [4]_.
     etable : bool, optional
@@ -1014,6 +1170,8 @@ def read_xstable_model(modelname, filename, etable=False):
 
     """
 
+    fname = str(filename) if isinstance(filename, Path) else filename
+
     # TODO: how to avoid loading this if no backend is available
     import sherpa.astro.io
     read_hdr = sherpa.astro.io.backend.get_header_data
@@ -1022,7 +1180,7 @@ def read_xstable_model(modelname, filename, etable=False):
     # What sort of a XSPEC table model is this?
     #
     try:
-        hdr1 = read_hdr(filename, blockname="PRIMARY")
+        hdr1 = read_hdr(fname, blockname="PRIMARY")
     except IOErr as ie:
         # The error message will be generic, so add some more
         # information.
@@ -1031,7 +1189,7 @@ def read_xstable_model(modelname, filename, etable=False):
 
     hduclas1 = hdr1.get("HDUCLAS1")
     if hduclas1 is None:
-        raise IOErr("nokeyword", filename, "HDUCLAS1")
+        raise IOErr("nokeyword", fname, "HDUCLAS1")
 
     if hduclas1.value != 'XSPEC TABLE MODEL':
         # TODO: change Exception to something more useful
@@ -1044,9 +1202,9 @@ def read_xstable_model(modelname, filename, etable=False):
     escale = hdr1.get("ESCALE")
     nxflt = hdr1.get("NXFLTEXP")
     if redshift is None:
-        raise IOErr("nokeyword", filename, "REDSHIFT")
+        raise IOErr("nokeyword", fname, "REDSHIFT")
     if model is None:
-        raise IOErr("nokeyword", filename, "ADDMODEL")
+        raise IOErr("nokeyword", fname, "ADDMODEL")
 
     addredshift = bool_cast(redshift.value)
     addmodel = bool_cast(model.value)
@@ -1057,32 +1215,34 @@ def read_xstable_model(modelname, filename, etable=False):
     #
     nxfltexp = 1 if nxflt is None else int(nxflt.value)
     if nxfltexp > 1:
-        raise IOErr(f"No support for NXFLTEXP={nxfltexp} in {filename}")
+        raise IOErr(f"No support for NXFLTEXP={nxfltexp} in {fname}")
 
-    colkeys = ['NAME', 'INITIAL', 'DELTA', 'BOTTOM', 'TOP',
-               'MINIMUM', 'MAXIMUM']
-
-    hdu2, name2 = read_tbl(filename, colkeys=colkeys,
+    colkeys = ['NAME', 'INITIAL', 'DELTA', 'BOTTOM', 'TOP', 'MINIMUM',
+               'MAXIMUM']
+    hdu2, name2 = read_tbl(fname, colkeys=colkeys,
                            blockname="PARAMETERS", fix_type=False)
     hdr2 = hdu2.header
-    cols2 = [col.values for col in hdu2.columns]
+    cols2 = {col.name: col.values for col in hdu2.columns}
 
     nintkey = hdr2.get("NINTPARM")
     if nintkey is None:
-        raise IOErr("nokeyword", filename, "NINTPARM")
+        raise IOErr("nokeyword", fname, "NINTPARM")
 
     # The constructor does not need this but the XSPEC model library
     # has historically been very poor at reporting missing or invalid
-    # information, often preferrnig to crash, so ensure this required
+    # information, often preferring to crash, so ensure this required
     # keyword is present.
     #
     if hdr2.get("NADDPARM") is None:
-        raise IOErr("nokeyword", filename, "NADDPARM")
+        raise IOErr("nokeyword", fname, "NADDPARM")
 
     nint = int(nintkey.value)
-    return XSTableModel(filename, modelname, *cols2,
-                        nint=nint, addmodel=addmodel,
-                        addredshift=addredshift,
+    return XSTableModel(fname, name=modelname, parnames=cols2["NAME"],
+                        initvals=cols2["INITIAL"],
+                        delta=cols2["DELTA"], mins=cols2["BOTTOM"],
+                        maxes=cols2["TOP"], hardmins=cols2["MINIMUM"],
+                        hardmaxes=cols2["MAXIMUM"], nint=nint,
+                        addmodel=addmodel, addredshift=addredshift,
                         addescale=addescale, etable=etable)
 
 
@@ -1093,8 +1253,10 @@ def read_xstable_model(modelname, filename, etable=False):
 __all__ : tuple[str, ...]
 __all__ = ('get_xschatter', 'get_xsabund', 'get_xscosmo', 'get_xsxsect',
            'set_xschatter', 'set_xsabund', 'set_xscosmo', 'set_xsxsect',
-           'get_xsversion', 'set_xsxset', 'get_xsxset', 'set_xsstate',
-           'get_xsstate', 'get_xsabundances', 'set_xsabundances')
+           'get_xsversion',
+           'set_xsxset', 'get_xsxset', 'clear_xsxset',
+           'set_xsstate', 'get_xsstate',
+           'get_xsabundances', 'set_xsabundances')
 
 
 class XSBaseParameter(Parameter):
@@ -1128,15 +1290,17 @@ class XSBaseParameter(Parameter):
     --------
 
     >>> p = XSBaseParameter('mod', 'p', 2, min=1, max=9, hard_min=0, hard_max=10)
-    >>> p.min
+    >>> print(p.min)
     0.0
-    >>> p.hard_min
+    >>> print(p.hard_min)
     0.0
-    >>> p.max
+    >>> print(p.max)
     10.0
-    >>> p.hard_max
+    >>> print(p.hard_max)
     10.0
     >>> p.val = 20
+    Traceback (most recent call last):
+        ...
     sherpa.utils.err.ParameterErr: parameter mod.p has a maximum of 10
 
     """
@@ -1189,22 +1353,26 @@ class XSParameter(XSBaseParameter):
     >>> p = XSParameter('mod', 'p', 2, min=1, max=9, hard_min=0, hard_max=10)
     >>> p.frozen
     False
-    >>> p.min
+    >>> print(p.min)
     0.0
-    >>> p.hard_min
+    >>> print(p.hard_min)
     0.0
-    >>> p.max
+    >>> print(p.max)
     10.0
-    >>> p.hard_max
+    >>> print(p.hard_max)
     10.0
     >>> p.val = 20
+    Traceback (most recent call last):
+        ...
     sherpa.utils.err.ParameterErr: parameter mod.p has a maximum of 10
     >>> p.max = 30
+    Traceback (most recent call last):
+        ...
     sherpa.utils.err.ParameterErr: parameter mod.p has a hard maximum of 10
     >>> p.hard_max = 30
-    >>> p.max
+    >>> print(p.max)
     30.0
-    >>> p.hard_max
+    >>> print(p.hard_max)
     30.0
     >>> p.val = 20
     >>> p.frozen
@@ -1639,8 +1807,12 @@ class XSTableModel(XSModel):
                 raise ParameterErr('edge', self.name, 'maximum', param._hard_max)
 
         tabtype = 'add' if self.addmodel else 'exp' if self.etable else 'mul'
-        return _xspec.tabint(p, *args,
-                             filename=self.filename, tabtype=tabtype)
+        if not self.addmodel:
+            return _xspec.tabint(p, *args,
+                                 filename=self.filename, tabtype=tabtype)
+
+        return p[-1] * _xspec.tabint(p[:-1], *args,
+                                     filename=self.filename, tabtype=tabtype)
 
 
 def mknorm(name: str, **kwargs) -> Parameter:
@@ -1702,10 +1874,21 @@ def mkabund(name: str,
                        hard_min=minval, hard_max=maxval, frozen=True)
 
 
+def mkRScolumn(name) -> XSParameter:
+    """Make a RScolumn parameter."""
+
+    return XSParameter(name, 'RScolumn', 0.0, min=0.0, max=10000.0,
+                       hard_min=0.0, hard_max=10000.0, frozen=True, units='10^22')
+
+
 class XSAdditiveModel(XSModel):
     """The base class for XSPEC additive models.
 
     The XSPEC additive models are listed at [1]_.
+
+    .. versionchanged:: 4.18.0
+       The "norm" parameter is now handled in the `calc` method rather
+       than in the compiled code.
 
     .. versionchanged:: 4.16.1
        If the last parameter sent during initialization is not named
@@ -1723,7 +1906,6 @@ class XSAdditiveModel(XSModel):
             if hasattr(self, "norm"):
                 raise ParameterErr("norm is set but not included in pars")
 
-            # Add in the norm parameter if needed
             self.norm = mknorm(name)
             pars = tuple(list(pars) + [self.norm])
 
@@ -1741,6 +1923,25 @@ class XSAdditiveModel(XSModel):
         norm = get_xspec_norm(dep, self(*args))
         param_apply_limits(norm, self.norm, **kwargs)
 
+    def calc(self, p, *args, **kwargs):
+        # Apply the normalization here and pass the remaining
+        # parameters to the model (allowing for the possibility of
+        # caching).
+        #
+        # See https://github.com/sherpa/sherpa/issues/767 for an
+        # extensive discussion including performance benchmarks.
+        #
+        # While some XSPEC models seem to have an internal cache for
+        # the norm similar to this decorator, in other cases, we see
+        # 20% speed-ups in the fitting time.  Details depend a lot on
+        # the data and models in case. At the very least, no case has
+        # been found where this decorator slows down the fitting
+        # process significantly, thus it is justified to apply it
+        # broadly to all XSAdditiveModels.  See
+        # `sherpa/astro/xspec/tests/test_xspec_caching_performance.py`.
+        #
+        return p[-1] * super().calc(p[:-1], *args, **kwargs)
+
 
 class XSMultiplicativeModel(XSModel):
     """The base class for XSPEC multiplicative models.
@@ -1750,7 +1951,7 @@ class XSMultiplicativeModel(XSModel):
     References
     ----------
 
-    .. [1] https://heasarc.gsfc.nasa.gov/docs/xanadu/xspec/manual/Multiplivative.html
+    .. [1] https://heasarc.gsfc.nasa.gov/docs/xanadu/xspec/manual/Multiplicative.html
 
     """
 
@@ -1807,8 +2008,8 @@ class XSConvolutionKernel(XSModel):
        Param        Type          Value          Min          Max      Units
        -----        ----          -----          ---          ---      -----
        xscflux.Emin frozen          0.5            0        1e+06        keV
-       xscflux.Emax frozen           10            0        1e+06        keV
-       xscflux.lg10Flux thawed          -12         -100          100        cgs
+       xscflux.Emax frozen            7            0        1e+06        keV
+       xscflux.lg10Flux thawed        -12.1         -100          100        cgs
 
     The convolution models are not evaluated directly. Instead they
     are applied to a model expression which you specify as the
@@ -1942,21 +2143,21 @@ class XSConvolutionModel(CompositeModel, XSModel):
        Param        Type          Value          Min          Max      Units
        -----        ----          -----          ---          ---      -----
        xscflux.Emin frozen          0.5            0        1e+06        keV
-       xscflux.Emax frozen           10            0        1e+06        keV
-       xscflux.lg10Flux thawed          -12         -100          100        cgs
-       phabs.nH     thawed            1            0       100000 10^22 atoms / cm^2
-       powerlaw.PhoIndex thawed            1           -2            9
+       xscflux.Emax frozen            7            0        1e+06        keV
+       xscflux.lg10Flux thawed        -12.1         -100          100        cgs
+       phabs.nH     thawed            1            0        1e+06 10^22 atoms / cm^2
+       powerlaw.PhoIndex thawed            1           -3           10
        powerlaw.norm frozen            1            0        1e+24
 
     >>> print(mdl2)
     phabs * xscflux(powerlaw)
        Param        Type          Value          Min          Max      Units
        -----        ----          -----          ---          ---      -----
-       phabs.nH     thawed            1            0       100000 10^22 atoms / cm^2
+       phabs.nH     thawed            1            0        1e+06 10^22 atoms / cm^2
        xscflux.Emin frozen          0.5            0        1e+06        keV
-       xscflux.Emax frozen           10            0        1e+06        keV
-       xscflux.lg10Flux thawed          -12         -100          100        cgs
-       powerlaw.PhoIndex thawed            1           -2            9
+       xscflux.Emax frozen            7            0        1e+06        keV
+       xscflux.lg10Flux thawed        -12.1         -100          100        cgs
+       powerlaw.PhoIndex thawed            1           -3           10
        powerlaw.norm frozen            1            0        1e+24
 
     """
@@ -2023,7 +2224,7 @@ class XSagauss(XSAdditiveModel):
 
     See Also
     --------
-    XSgaussian, XSzagauss, XSzgauss
+    XSgaussian, XSvagauss, XSzagauss, XSzgauss, XSzvagauss
 
     References
     ----------
@@ -2279,8 +2480,8 @@ class XSapec(XSAdditiveModel):
 
     See Also
     --------
-    XSbapec, XSbvapec, XSbvvapec, XSeebremss, XSnlapec, XSsnapec,
-    XSvapec, XSvvapec, XSwdem
+    XSbapec, XSbvapec, XSbvvapec, XSeebremss, XSnlapec, XSrsapec,
+    XSsnapec, XSvapec, XSvvapec, XSwdem
 
     References
     ----------
@@ -2481,7 +2682,7 @@ class XSbcie(XSAdditiveModel):
     .. versionadded:: 4.16.1
        This model requires XSPEC 12.14.0 or later.
 
-    Parameters
+    Attributes
     ----------
     kT
         The plasma temperature in keV.
@@ -2539,7 +2740,7 @@ class XSbcoolflow(XSAdditiveModel):
     .. versionadded:: 4.16.1
        This model requires XSPEC 12.14.0 or later.
 
-    Parameters
+    Attributes
     ----------
     lowT
         The low temperature in keV.
@@ -2592,10 +2793,14 @@ class XSbcph(XSAdditiveModel):
 
     The model is described at [1]_.
 
+    .. versionchanged:: 4.17.1
+       The default Redshift parameter has been changed from 0 to 0.1 to
+       match version 12.14.1 of XSPEC.
+
     .. versionadded:: 4.16.1
        This model requires XSPEC 12.14.0 or later.
 
-    Parameters
+    Attributes
     ----------
     peakT
         The peak temperature in keV.
@@ -2630,7 +2835,7 @@ class XSbcph(XSAdditiveModel):
     def __init__(self, name='bcph'):
         self.peakT = XSParameter(name, 'peakT', 2.2, min=0.1, max=100.0, hard_min=0.1, hard_max=100.0, units='keV')
         self.Abund = XSParameter(name, 'Abund', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
-        self.Redshift = mkRedshift(name, minval=0, maxval=50)
+        self.Redshift = mkRedshift(name, default=0.1, minval=0, maxval=50)
         self.Velocity = mkVelocity(name)
         self.switch = mkswitch(name)
 
@@ -2649,7 +2854,7 @@ class XSbequil(XSAdditiveModel):
     .. versionadded:: 4.16.1
        This model requires XSPEC 12.14.0 or later.
 
-    Parameters
+    Attributes
     ----------
     kT
         The temperature in keV.
@@ -2748,6 +2953,78 @@ class XSbexpcheb6(XSAdditiveModel):
                 self.CPcoef4, self.CPcoef5, self.CPcoef6, self.nH,
                 self.abundanc, self.Redshift, self.Velocity,
                 self.switch)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.1")
+class XSbfekblor(XSAdditiveModel):
+    """The XSPEC bfekblor model: Fe Kbeta line at high resolution.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.19.0
+       This model requires XSPEC 12.15.1 or later.
+
+    Attributes
+    ----------
+    Velocity
+       The velocity broadening in km/s.
+    norm
+       The total emission (in photom/cm^2/s) in the line.
+
+    See Also
+    --------
+    XSbfeklor, XSfekblor, XSzbfekblor, XSzfekblor
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelFekblor.html
+
+    """
+
+    __function__ = "C_bFeKbetafromFourLorentzians"
+
+    def __init__(self, name='bfekblor'):
+        self.Velocity = mkVelocity(name)
+
+        pars = (self.Velocity,)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.1")
+class XSbfeklor(XSAdditiveModel):
+    """The XSPEC bfeklor model: Fe Kalpha line at high resolution.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.19.0
+       This model requires XSPEC 12.15.1 or later.
+
+    Attributes
+    ----------
+    Velocity
+       The velocity broadening in km/s.
+    norm
+       The total emission (in photom/cm^2/s) in the line.
+
+    See Also
+    --------
+    XSbfekblor, XSfeklor, XSzbfeklor, XSzfeklor
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelFeklor.html
+
+    """
+
+    __function__ = "C_bFeKfromSevenLorentzians"
+
+    def __init__(self, name='bfeklor'):
+        self.Velocity = mkVelocity(name)
+
+        pars = (self.Velocity,)
         XSAdditiveModel.__init__(self, name, pars)
 
 
@@ -3077,6 +3354,7 @@ class XSbbody(XSAdditiveModel):
         self.kT = XSParameter(name, 'kT', 3.0, 1.e-2, 100., 1e-4, 200, units='keV')
 
         XSAdditiveModel.__init__(self, name, (self.kT, ))
+        self.cache = 0
 
 
 class XSbbodyrad(XSAdditiveModel):
@@ -3109,6 +3387,7 @@ class XSbbodyrad(XSAdditiveModel):
         self.kT = XSParameter(name, 'kT', 3., 1e-3, 100, 1e-4, 200, units='keV')
 
         XSAdditiveModel.__init__(self, name, (self.kT, ))
+        self.cache = 0
 
 
 # DOC-NOTE: the XSPEC documentation has a different parameter order to
@@ -3893,7 +4172,7 @@ class XSbvcie(XSAdditiveModel):
     .. versionadded:: 4.16.1
        This model requires XSPEC 12.14.0 or later.
 
-    Parameters
+    Attributes
     ----------
     kT
         The plasma temperature in keV.
@@ -3961,7 +4240,7 @@ class XSbvcoolflow(XSAdditiveModel):
     .. versionadded:: 4.16.1
        This model requires XSPEC 12.14.0 or later.
 
-    Parameters
+    Attributes
     ----------
     lowT
         The low temperature in keV.
@@ -4029,10 +4308,14 @@ class XSbvcph(XSAdditiveModel):
 
     The model is described at [1]_.
 
+    .. versionchanged:: 4.17.1
+       The default Redshift parameter has been changed from 0 to 0.1 to
+       match version 12.14.1 of XSPEC.
+
     .. versionadded:: 4.16.1
        This model requires XSPEC 12.14.0 or later.
 
-    Parameters
+    Attributes
     ----------
     peakT
         The peak temperature in keV.
@@ -4080,7 +4363,7 @@ class XSbvcph(XSAdditiveModel):
         self.Ca = XSParameter(name, 'Ca', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
         self.Fe = XSParameter(name, 'Fe', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
         self.Ni = XSParameter(name, 'Ni', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
-        self.Redshift = XSParameter(name, 'Redshift', 0.0, min=0.0, max=50.0, hard_min=0.0, hard_max=50.0, frozen=True)
+        self.Redshift = mkRedshift(name, default=0.1, minval=0, maxval=50)
         self.Velocity = mkVelocity(name)
         self.switch = mkswitch(name)
 
@@ -4101,7 +4384,7 @@ class XSbvequil(XSAdditiveModel):
     .. versionadded:: 4.16.1
        This model requires XSPEC 12.14.0 or later.
 
-    Parameters
+    Attributes
     ----------
     kT
         The temperature in keV.
@@ -4898,7 +5181,7 @@ class XSbvvcie(XSAdditiveModel):
     .. versionadded:: 4.16.1
        This model requires XSPEC 12.14.0 or later.
 
-    Parameters
+    Attributes
     ----------
     kT
         The plasma temperature in keV.
@@ -6563,7 +6846,7 @@ class XScie(XSAdditiveModel):
     .. versionadded:: 4.16.1
        This model requires XSPEC 12.14.0 or later.
 
-    Parameters
+    Attributes
     ----------
     kT
         The plasma temperature in keV.
@@ -7127,6 +7410,10 @@ class XScph(XSAdditiveModel):
 
     The model is described at [1]_.
 
+    .. versionchanged:: 4.17.1
+       The default Redshift parameter has gone back to 0.1 to match
+       version 12.14.1 of XSPEC.
+
     .. versionchanged:: 4.16.1
        The switch parameter default has changed from 1 to 2 to match
        XSPEC 12.14.0 and the maximum value is now 3.
@@ -7170,7 +7457,7 @@ class XScph(XSAdditiveModel):
                                  units='keV')
         self.Abund = XSParameter(name, 'Abund', 1, 0, 1000, 0, 1000,
                                  frozen=True)
-        self.Redshift = mkRedshift(name, minval=0, maxval=50)
+        self.Redshift = mkRedshift(name, default=0.1, minval=0, maxval=50)
         self.switch = mkswitch(name)
 
         pars = (self.peakT, self.Abund, self.Redshift, self.switch)
@@ -7621,6 +7908,7 @@ class XSdiskpn(XSAdditiveModel):
         self.R_in = XSParameter(name, 'R_in', 6., 6., 1000., 6.0, 1000, units='R_g')
 
         XSAdditiveModel.__init__(self, name, (self.T_max, self.R_in))
+        self.cache = 0
 
 
 @version_at_least("12.14.0")
@@ -7659,7 +7947,7 @@ class XSeebremss(XSAdditiveModel):
     def __init__(self, name='eebremss'):
         self.T = XSParameter(name, 'T', 1.0, min=0.05, max=10000000000.0, hard_min=0.05, hard_max=10000000000.0, units='keV')
         self.eperh = XSParameter(name, 'eperh', 1.2, min=0.0, max=10.0, hard_min=0.0, hard_max=10.0, frozen=True)
-        self.Redshift = mkRedshift(0)
+        self.Redshift = mkRedshift(name)
 
         pars = (self.T, self.eperh, self.Redshift)
         XSAdditiveModel.__init__(self, name, pars)
@@ -8008,6 +8296,7 @@ class XSexpdec(XSAdditiveModel):
         self.factor = XSParameter(name, 'factor', 1.0, 0., 100.0, 0.0, 100)
 
         XSAdditiveModel.__init__(self, name, (self.factor, ))
+        self.cache = 0
 
 
 @version_at_least("12.14.0")
@@ -8093,6 +8382,74 @@ class XSezdiskbb(XSAdditiveModel):
         self.T_max = XSParameter(name, 'T_max', 1., 0.01, 100., 0.01, 100, units='keV')
 
         XSAdditiveModel.__init__(self, name, (self.T_max, ))
+        self.cache = 0
+
+
+@version_at_least("12.15.1")
+class XSfekblor(XSAdditiveModel):
+    """The XSPEC fekblor model: Fe Kbeta line at high resolution.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.19.0
+       This model requires XSPEC 12.15.1 or later.
+
+    Attributes
+    ----------
+    norm
+       The total emission (in photom/cm^2/s) in the line.
+
+    See Also
+    --------
+    XSbfekblor, XSfeklor, XSzbfekblor, XSzfekblor
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelFekblor.html
+
+    """
+
+    __function__ = "C_FeKbetafromFourLorentzians"
+
+    def __init__(self, name='fekblor'):
+
+        pars = ()
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.0")
+class XSfeklor(XSAdditiveModel):
+    """The XSPEC feklor model: Fe Kalpha line at high resolution.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    norm
+       The total emission (in photom/cm^2/s) in the line.
+
+    See Also
+    --------
+    XSbfeklor, XSfekblor, XSzbfeklor, XSzfeklor
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelFeklor.html
+
+    """
+
+    __function__ = "C_FeKfromSevenLorentzians"
+
+    def __init__(self, name='feklor'):
+
+        # norm parameter is automatically added by XSAdditiveModel
+        pars = ()
+        XSAdditiveModel.__init__(self, name, pars)
 
 
 class XSgaussian(XSAdditiveModel):
@@ -8111,7 +8468,7 @@ class XSgaussian(XSAdditiveModel):
 
     See Also
     --------
-    XSagauss, XSlorentz, XSvoigt, XSzagauss, XSzgauss
+    XSagauss, XSlorentz, XSvgaussian, XSvoigt, XSzagauss, XSzgauss
 
     References
     ----------
@@ -8805,7 +9162,7 @@ class XSkerrdisk(XSAdditiveModel):
 
     """
 
-    __function__ = "C_spin"
+    __function__ = "dospin" if equal_or_greater_than("12.15.1") else "C_spin"
 
     def __init__(self, name='kerrdisk'):
         self.lineE = XSParameter(name, 'lineE', 6.4, 0.1, 100., 0.1, 100, units='keV', frozen=True)
@@ -9172,7 +9529,7 @@ class XSlorentz(XSAdditiveModel):
 
     See Also
     --------
-    XSgaussian, XSvoigt
+    XSgaussian, XSvlorentz, XSvoigt, XSzlorentz
 
     References
     ----------
@@ -9528,6 +9885,7 @@ class XSnsa(XSAdditiveModel):
 
         pars = (self.LogT_eff, self.M_ns, self.R_ns, self.MagField)
         XSAdditiveModel.__init__(self, name, pars)
+        self.cache = 0
 
 
 class XSnsagrav(XSAdditiveModel):
@@ -9567,6 +9925,7 @@ class XSnsagrav(XSAdditiveModel):
 
         pars = (self.LogT_eff, self.NSmass, self.NSrad)
         XSAdditiveModel.__init__(self, name, pars)
+        self.cache = 0
 
 
 class XSnsatmos(XSAdditiveModel):
@@ -9849,7 +10208,7 @@ class XSnthComp(XSAdditiveModel):
 
     """
 
-    __function__ = "C_nthcomp"
+    __function__ = "donthcomp" if equal_or_greater_than("12.15.1") else "C_nthcomp"
 
     def __init__(self, name='nthcomp'):
         self.Gamma = XSParameter(name, 'Gamma', 1.7, 1.001, 5., 1.001, 10.)
@@ -9946,6 +10305,7 @@ class XSoptxagn(XSAdditiveModel):
                 self.rcor, self.logrout, self.kT_e, self.tau, self.Gamma,
                 self.fpl, self.fcol, self.tscat, self.Redshift)
         XSAdditiveModel.__init__(self, name, pars)
+        self.cache = 0
 
 
 class XSoptxagnf(XSAdditiveModel):
@@ -10028,6 +10388,7 @@ class XSoptxagnf(XSAdditiveModel):
                 self.rcor, self.logrout, self.kT_e, self.tau, self.Gamma,
                 self.fpl, self.Redshift)
         XSAdditiveModel.__init__(self, name, pars)
+        self.cache = 0
 
 
 class XSpegpwrlw(XSAdditiveModel):
@@ -10068,6 +10429,7 @@ class XSpegpwrlw(XSAdditiveModel):
 
         pars = (self.PhoIndex, self.eMin, self.eMax)
         XSAdditiveModel.__init__(self, name, pars)
+        self.cache = 0
 
 
 # DOC-NOTE: the parameter order in the XSPEC documentation is very different
@@ -10376,6 +10738,7 @@ class XSposm(XSAdditiveModel):
     def __init__(self, name='posm'):
 
         XSAdditiveModel.__init__(self, name, ())
+        self.cache = 0
 
 
 class XSpshock(XSAdditiveModel):
@@ -10550,6 +10913,7 @@ class XSredge(XSAdditiveModel):
         self.kT = XSParameter(name, 'kT', 1., 0.001, 100., 0.001, 100, units='keV')
 
         XSAdditiveModel.__init__(self, name, (self.edge, self.kT))
+        self.cache = 0
 
     def guess(self, dep, *args, **kwargs):
         XSAdditiveModel.guess(self, dep, *args, **kwargs)
@@ -10631,6 +10995,100 @@ class XSrefsch(XSAdditiveModel):
                 self.T_disk, self.xi, self.Betor10, self.Rin, self.Rout,
                 self.accuracy)
         XSAdditiveModel.__init__(self, name, pars)
+        self.cache = 0
+
+
+@version_at_least("12.15.1")
+class XSrsapec(XSAdditiveModel):
+    """The XSPEC rsapec model: APEC emission spectrum with resonance scattering.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.19.0
+       This model requires XSPEC 12.15.1 or later.
+
+    Attributes
+    ----------
+    kT
+       The temperature of the plasma, in keV.
+    Abundanc
+       The metal abundance of the plasma, as defined by the
+       ``set_xsabund`` function and the "APEC_TRACE_ABUND" xset
+       keyword.
+    Redshift
+       The redshift of the plasma.
+    Velocity
+       The gaussian sigma for velocity broadening, in km/s.
+    RScolumn
+       The resonance scattering column (10^22 cm^-2).
+    norm
+       The normalization of the model: see [1]_ for an explanation
+       of the units.
+
+    See Also
+    --------
+    XSapec, XSrsvapec, XSrsvvapec
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelRsapec.html
+
+    """
+
+    __function__ = "C_rsapec"
+
+    def __init__(self, name='rsapec'):
+        self.kT = XSParameter(name, 'kT', 1.0, min=0.008, max=64.0, hard_min=0.008, hard_max=64.0, units='keV')
+        self.Abundanc = mkAbundanc(name)
+        self.Redshift = mkRedshift(name)
+        self.Velocity = mkVelocity(name)
+        self.RScolumn = mkRScolumn(name)
+
+        pars = (self.kT, self.Abundanc, self.Redshift, self.Velocity, self.RScolumn)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+# Is rsgauss the same as rsgaussian? This is not the first model with this
+# naming confusion.
+#
+@version_at_least("12.15.1")
+class XSrsgaussian(XSAdditiveModel):
+    """The XSPEC rsgaussian model: gaussian line profile with resonance scattering
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.19.0
+       This model requires XSPEC 12.15.1 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy in keV.
+    Sigma
+       The line width in keV.
+    Tau0
+       The optical depth at the line peak.
+    norm
+       The flux in the line (in photon/cm^2/s) before scattering
+       correction.
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelRsgauss.html
+
+    """
+
+    __function__ = "C_rsgaussianLine"
+
+    def __init__(self, name='rsgaussian'):
+        self.LineE = XSParameter(name, 'LineE', 6.5, min=0.0, max=1000000.0, hard_min=0.0, hard_max=1000000.0, units='keV')
+        self.Sigma = XSParameter(name, 'Sigma', 0.1, min=0.0, max=10.0, hard_min=0.0, hard_max=20.0, units='keV')
+        self.Tau0 = XSParameter(name, 'Tau0', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0)
+
+        pars = (self.LineE, self.Sigma, self.Tau0)
+        XSAdditiveModel.__init__(self, name, pars)
 
 
 class XSrnei(XSAdditiveModel):
@@ -10659,7 +11117,7 @@ class XSrnei(XSAdditiveModel):
 
     See Also
     --------
-    XSnei, XSgnei, XSvrnei, XSvvrnei
+    XSnei, XSrnei, XSgnei, XSvrnei, XSvvrnei
 
     References
     ----------
@@ -10679,6 +11137,360 @@ class XSrnei(XSAdditiveModel):
 
         pars = (self.kT, self.kT_init, self.Abundanc, self.Tau,
                 self.Redshift)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.1")
+class XSrsrnei(XSAdditiveModel):
+    """The XSPEC rsrnei model: Non-equilibrium recombining collisional plasma with resonance scattering.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.19.0
+       This model requires XSPEC 12.15.1 or later.
+
+    Attributes
+    ----------
+    kT
+       The temperature of the plasma, in keV.
+    kT_init
+       The initial temperature of the plasma, in keV.
+    Abundanc
+       The metal abundance of the plasma, as defined by the
+       ``set_xsabund`` function.
+    Tau
+       The ionization timescale in units of s/cm^3.
+    Redshift
+       The redshift of the plasma.
+    Velocity
+       The gaussian sigma for velocity broadening, in km/s.
+    RScolumn
+       The resonance scattering column (10^22 cm^-2).
+    norm
+       The normalization of the model: see [1]_ for an explanation
+       of the units.
+
+    See Also
+    --------
+    XSrnei, XSrsvrnei, XSrsvvrnei
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelRsrnei.html
+
+    """
+
+    __function__ = "C_rsrnei"
+
+    def __init__(self, name='rsrnei'):
+        self.kT = XSParameter(name, 'kT', 0.5, min=0.0808, max=79.9, hard_min=0.0808, hard_max=79.9, units='keV')
+        self.kT_init = XSParameter(name, 'kT_init', 1.0, min=0.0808, max=79.9, hard_min=0.0808, hard_max=79.9, units='keV')
+        self.Abundanc = XSParameter(name, 'Abundanc', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=10000.0, frozen=True)
+        self.Tau = XSParameter(name, 'Tau', 100000000000.0, min=100000000.0, max=50000000000000.0, hard_min=100000000.0, hard_max=50000000000000.0, units='s/cm^3')
+        self.Redshift = mkRedshift(name)
+        self.Velocity = mkVelocity(name)
+        self.RScolumn = mkRScolumn(name)
+
+        pars = (self.kT, self.kT_init, self.Abundanc, self.Tau, self.Redshift, self.Velocity, self.RScolumn)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.1")
+class XSrsvapec(XSAdditiveModel):
+    """The XSPEC rsvapec model: APEC emission spectrum with resonance scattering.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.19.0
+       This model requires XSPEC 12.15.1 or later.
+
+    Attributes
+    ----------
+    kT
+       The temperature of the plasma, in keV.
+    He, C, N, O, Ne, Mg, Al, Si, S, Ar, Ca, Fe, Ni
+        The abundance of the element in solar units.
+    Redshift
+       The redshift of the plasma.
+    Velocity
+       The gaussian sigma for velocity broadening, in km/s.
+    RScolumn
+       The resonance scattering column (10^22 cm^-2).
+    norm
+       The normalization of the model: see [1]_ for an explanation
+       of the units.
+
+    See Also
+    --------
+    XSrsapec, XSrsvvapec, XSvapec
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelRsapec.html
+
+    """
+
+    __function__ = "C_rsvapec"
+
+    def __init__(self, name='rsvapec'):
+        self.kT = XSParameter(name, 'kT', 6.5, min=0.0808, max=68.447, hard_min=0.0808, hard_max=68.447, units='keV')
+        self.He = XSParameter(name, 'He', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.C = XSParameter(name, 'C', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.N = XSParameter(name, 'N', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.O = XSParameter(name, 'O', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ne = XSParameter(name, 'Ne', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Mg = XSParameter(name, 'Mg', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Al = XSParameter(name, 'Al', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Si = XSParameter(name, 'Si', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.S = XSParameter(name, 'S', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ar = XSParameter(name, 'Ar', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ca = XSParameter(name, 'Ca', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Fe = XSParameter(name, 'Fe', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ni = XSParameter(name, 'Ni', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Redshift = mkRedshift(name)
+        self.Velocity = mkVelocity(name)
+        self.RScolumn = mkRScolumn(name)
+
+        pars = (self.kT, self.He, self.C, self.N, self.O, self.Ne, self.Mg, self.Al, self.Si, self.S, self.Ar, self.Ca, self.Fe, self.Ni, self.Redshift, self.Velocity, self.RScolumn)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.1")
+class XSrsvrnei(XSAdditiveModel):
+    """The XSPEC rsvrnei model: Non-equilibrium recombining collisional plasma with resonance scattering.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.19.0
+       This model requires XSPEC 12.15.1 or later.
+
+    Attributes
+    ----------
+    kT
+       The temperature of the plasma, in keV.
+    kT_init
+       The initial temperature of the plasma, in keV.
+    H
+        The H abundance: it should be set to 0 to switch on and
+        1 to switch off the free-free continuum.
+    He, C, N, O, Ne, Mg, Si, S, Ar, Ca, Fe, Ni
+        The abundance of the element, with respect to Solar.
+    Tau
+       The ionization timescale in units of s/cm^3.
+    Redshift
+       The redshift of the plasma.
+    Velocity
+       The gaussian sigma for velocity broadening, in km/s.
+    RScolumn
+       The resonance scattering column (10^22 cm^-2).
+    norm
+       The normalization of the model: see [1]_ for an explanation
+       of the units.
+
+    See Also
+    --------
+    XSrsrnei, XSrsvvrnei, XSvrnei
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelRsrnei.html
+
+    """
+
+    __function__ = "C_rsvrnei"
+
+    def __init__(self, name='rsvrnei'):
+        self.kT = XSParameter(name, 'kT', 0.5, min=0.0808, max=79.9, hard_min=0.0808, hard_max=79.9, units='keV')
+        self.kT_init = XSParameter(name, 'kT_init', 1.0, min=0.0808, max=79.9, hard_min=0.0808, hard_max=79.9, units='keV')
+        self.H = XSParameter(name, 'H', 1.0, min=0.0, max=1.0, hard_min=0.0, hard_max=1.0, frozen=True)
+        self.He = XSParameter(name, 'He', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=10000.0, frozen=True)
+        self.C = XSParameter(name, 'C', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=10000.0, frozen=True)
+        self.N = XSParameter(name, 'N', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=10000.0, frozen=True)
+        self.O = XSParameter(name, 'O', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=10000.0, frozen=True)
+        self.Ne = XSParameter(name, 'Ne', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=10000.0, frozen=True)
+        self.Mg = XSParameter(name, 'Mg', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=10000.0, frozen=True)
+        self.Si = XSParameter(name, 'Si', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=10000.0, frozen=True)
+        self.S = XSParameter(name, 'S', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=10000.0, frozen=True)
+        self.Ar = XSParameter(name, 'Ar', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=10000.0, frozen=True)
+        self.Ca = XSParameter(name, 'Ca', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=10000.0, frozen=True)
+        self.Fe = XSParameter(name, 'Fe', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=10000.0, frozen=True)
+        self.Ni = XSParameter(name, 'Ni', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=10000.0, frozen=True)
+        self.Tau = XSParameter(name, 'Tau', 100000000000.0, min=100000000.0, max=50000000000000.0, hard_min=100000000.0, hard_max=50000000000000.0, units='s/cm^3')
+        self.Redshift = mkRedshift(name)
+        self.Velocity = mkVelocity(name)
+        self.RScolumn = mkRScolumn(name)
+
+        pars = (self.kT, self.kT_init, self.H, self.He, self.C, self.N, self.O, self.Ne, self.Mg, self.Si, self.S, self.Ar, self.Ca, self.Fe, self.Ni, self.Tau, self.Redshift, self.Velocity, self.RScolumn)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.1")
+class XSrsvvapec(XSAdditiveModel):
+    """The XSPEC rsvvapec model: APEC emission spectrum with resonance scattering.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.19.0
+       This model requires XSPEC 12.15.1 or later.
+
+    Attributes
+    ----------
+    kT
+       The temperature of the plasma, in keV.
+    H, He, Li, Be, B, C, N, O, F, Ne, Na, Mg, Al, Si, P, S, Cl, Ar,
+    K, Ca, Sc, Ti, V, Cr, Mn, Fe, Co, Ni, Cu, Zn
+       The abundance of the element in solar units.
+    Redshift
+       The redshift of the plasma.
+    Velocity
+       The gaussian sigma for velocity broadening, in km/s.
+    RScolumn
+       The resonance scattering column (10^22 cm^-2).
+    norm
+       The normalization of the model: see [1]_ for an explanation
+       of the units.
+
+    See Also
+    --------
+    XSrsapec, XSrsvapec, XSvvapec
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelRsapec.html
+
+    """
+
+    __function__ = "C_rsvvapec"
+
+    def __init__(self, name='rsvvapec'):
+        self.kT = XSParameter(name, 'kT', 6.5, min=0.0808, max=68.447, hard_min=0.0808, hard_max=68.447, units='keV')
+        self.H = XSParameter(name, 'H', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.He = XSParameter(name, 'He', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Li = XSParameter(name, 'Li', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Be = XSParameter(name, 'Be', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.B = XSParameter(name, 'B', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.C = XSParameter(name, 'C', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.N = XSParameter(name, 'N', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.O = XSParameter(name, 'O', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.F = XSParameter(name, 'F', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ne = XSParameter(name, 'Ne', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Na = XSParameter(name, 'Na', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Mg = XSParameter(name, 'Mg', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Al = XSParameter(name, 'Al', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Si = XSParameter(name, 'Si', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.P = XSParameter(name, 'P', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.S = XSParameter(name, 'S', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Cl = XSParameter(name, 'Cl', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ar = XSParameter(name, 'Ar', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.K = XSParameter(name, 'K', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ca = XSParameter(name, 'Ca', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Sc = XSParameter(name, 'Sc', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ti = XSParameter(name, 'Ti', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.V = XSParameter(name, 'V', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Cr = XSParameter(name, 'Cr', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Mn = XSParameter(name, 'Mn', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Fe = XSParameter(name, 'Fe', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Co = XSParameter(name, 'Co', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ni = XSParameter(name, 'Ni', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Cu = XSParameter(name, 'Cu', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Zn = XSParameter(name, 'Zn', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Redshift = mkRedshift(name)
+        self.Velocity = mkVelocity(name)
+        self.RScolumn = mkRScolumn(name)
+
+        pars = (self.kT, self.H, self.He, self.Li, self.Be, self.B, self.C, self.N, self.O, self.F, self.Ne, self.Na, self.Mg, self.Al, self.Si, self.P, self.S, self.Cl, self.Ar, self.K, self.Ca, self.Sc, self.Ti, self.V, self.Cr, self.Mn, self.Fe, self.Co, self.Ni, self.Cu, self.Zn, self.Redshift, self.Velocity, self.RScolumn)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.1")
+class XSrsvvrnei(XSAdditiveModel):
+    """The XSPEC rsvvrnei model: Non-equilibrium recombining collisional plasma with resonance scattering.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.19.0
+       This model requires XSPEC 12.15.1 or later.
+
+    Attributes
+    ----------
+    kT
+       The temperature of the plasma, in keV.
+    kT_init
+       The initial temperature of the plasma, in keV.
+    H
+       The H abundance: it should be set to 0 to switch on and
+       1 to switch off the free-free continuum.
+    He, Li, Be, B, C, N, O, F, Ne, Na, Mg, Al, Si, P, S, Cl, Ar,
+    K, Ca, Sc, Ti, V, Cr, Mn, Fe, Co, Ni, Cu, Zn
+       The abundance of the element, with respect to Solar.
+    Tau
+       The ionization timescale in units of s/cm^3.
+    Redshift
+       The redshift of the plasma.
+    Velocity
+       The gaussian sigma for velocity broadening, in km/s.
+    RScolumn
+       The resonance scattering column (10^22 cm^-2).
+    norm
+       The normalization of the model: see [1]_ for an explanation
+       of the units.
+
+    See Also
+    --------
+    XSrsrnei, XSrsvrnei, XSvvrnei
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelRsrnei.html
+
+    """
+
+    __function__ = "C_rsvvrnei"
+
+    def __init__(self, name='rsvvrnei'):
+        self.kT = XSParameter(name, 'kT', 0.5, min=0.0808, max=79.9, hard_min=0.0808, hard_max=79.9, units='keV')
+        self.kT_init = XSParameter(name, 'kT_init', 1.0, min=0.0808, max=79.9, hard_min=0.0808, hard_max=79.9, units='keV')
+        self.H = XSParameter(name, 'H', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.He = XSParameter(name, 'He', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Li = XSParameter(name, 'Li', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Be = XSParameter(name, 'Be', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.B = XSParameter(name, 'B', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.C = XSParameter(name, 'C', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.N = XSParameter(name, 'N', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.O = XSParameter(name, 'O', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.F = XSParameter(name, 'F', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ne = XSParameter(name, 'Ne', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Na = XSParameter(name, 'Na', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Mg = XSParameter(name, 'Mg', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Al = XSParameter(name, 'Al', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Si = XSParameter(name, 'Si', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.P = XSParameter(name, 'P', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.S = XSParameter(name, 'S', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Cl = XSParameter(name, 'Cl', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ar = XSParameter(name, 'Ar', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.K = XSParameter(name, 'K', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ca = XSParameter(name, 'Ca', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Sc = XSParameter(name, 'Sc', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ti = XSParameter(name, 'Ti', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.V = XSParameter(name, 'V', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Cr = XSParameter(name, 'Cr', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Mn = XSParameter(name, 'Mn', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Fe = XSParameter(name, 'Fe', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Co = XSParameter(name, 'Co', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Ni = XSParameter(name, 'Ni', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Cu = XSParameter(name, 'Cu', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Zn = XSParameter(name, 'Zn', 1.0, min=0.0, max=1000.0, hard_min=0.0, hard_max=1000.0, frozen=True)
+        self.Tau = XSParameter(name, 'Tau', 100000000000.0, min=100000000.0, max=50000000000000.0, hard_min=100000000.0, hard_max=50000000000000.0, units='s/cm^3')
+        self.Redshift = mkRedshift(name)
+        self.Velocity = mkVelocity(name)
+        self.RScolumn = mkRScolumn(name)
+
+        pars = (self.kT, self.kT_init, self.H, self.He, self.Li, self.Be, self.B, self.C, self.N, self.O, self.F, self.Ne, self.Na, self.Mg, self.Al, self.Si, self.P, self.S, self.Cl, self.Ar, self.K, self.Ca, self.Sc, self.Ti, self.V, self.Cr, self.Mn, self.Fe, self.Co, self.Ni, self.Cu, self.Zn, self.Tau, self.Redshift, self.Velocity, self.RScolumn)
         XSAdditiveModel.__init__(self, name, pars)
 
 
@@ -11026,6 +11838,125 @@ class XSssa(XSAdditiveModel):
         XSAdditiveModel.__init__(self, name, (self.te, self.y))
 
 
+@version_at_least("12.14.1")
+class XSsssed(XSAdditiveModel):
+    """The XSPEC sssed model: Shakura & Sunyaev spectral energy distribution
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.14.1 or later.
+
+    Attributes
+    ----------
+    mass
+       The black hole mass in solar units.
+    dist
+       The comoving (proper) distance in kpc.
+    logmdot
+       The accretion rate, in eddington units.
+    Rin
+       The inner most radius of the accretion flow in r_g.
+    cosi
+       The inclination angle of the disc.
+    kTe_th
+       The electron temparatire the the thermal corona in keV. If
+       negative then it represents the innre hot Comptonisation
+       component.
+    kTe_nt
+       The apparent electron temperature for non-thermal corona (keV),
+       recommended to be fixed at 300 to mimic non-thermal electron
+       distribution. If negative then the model gives the
+       Comptonisation component in the passive disc corona region.
+    Gamma_th
+       The photon index of the inner hot corona. If negative then only
+       the inner Compton component is used.
+    Gamma_nt
+       The photon index of the disk-corona. If negative then the model
+       gives the outer disk.
+    frac_th
+       The fraction of the hot Comptonising component to the total
+       Comptonisation.
+    Rcor
+       The outer radius of the disc-corona region in r_g.
+    logrout
+       The outer radius if the accretion disc. If this parameter is -1
+       then the self-gravity radius, as calculated by Laor & Netzer
+       (1989) is used.
+    redshift
+       The redshift. This must be fixed.
+    color_cor
+       The switching parameter for colour correction: 0 no correction,
+       1 means use the approach as XSoptxagnf.
+    norm
+       This must be fixed to 1.
+
+    See Also
+    --------
+    XSoptxagnf
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelSssed.html
+
+    """
+
+    __function__ = "sssed"
+
+    def __init__(self, name='sssed'):
+        self.mass = XSParameter(name, 'mass', 10.0, min=1.0,
+                                max=10000000000.0, hard_min=1.0,
+                                hard_max=10000000000.0, frozen=True,
+                                units='solar')
+        self.dist = XSParameter(name, 'dist', 10.0, min=0.1,
+                                max=1000000000.0, hard_min=0.1,
+                                hard_max=1000000000.0, frozen=True,
+                                units='kpc')
+        self.logmdot = XSParameter(name, 'logmdot', 0.1, min=-3.0,
+                                   max=3.0, hard_min=-3.0,
+                                   hard_max=3.0, units='real')
+        self.Rin = XSParameter(name, 'Rin', 6.0, min=1.0, max=500.0,
+                               hard_min=1.0, hard_max=500.0, units='Rg')
+        self.cosi = XSParameter(name, 'cosi', 0.5, min=0.0, max=0.95,
+                                hard_min=0.0, hard_max=0.95, frozen=True)
+        self.kTe_th = XSParameter(name, 'kTe_th', 10.0, min=4.0,
+                                  max=300.0, hard_min=4.0,
+                                  hard_max=300.0, units='keV(-th)')
+        self.kTe_nt = XSParameter(name, 'kTe_nt', 300.0, min=10.0,
+                                  max=300.0, hard_min=10.0,
+                                  hard_max=300.0, frozen=True,
+                                  units='keV(-nt)')
+        self.Gamma_th = XSParameter(name, 'Gamma_th', 1.7, min=1.4,
+                                    max=4.0, hard_min=1.4,
+                                    hard_max=4.0)
+        self.Gamma_nt = XSParameter(name, 'Gamma_nt', 2.2, min=1.9,
+                                    max=4.0, hard_min=1.9,
+                                    hard_max=4.0, units='(-disk)')
+        # Over-ride the settings from 12.14.1 as they do not make sense
+        self.frac_th = XSParameter(name, 'frac_th', 0.2, min=0.0,
+                                   max=1.0, hard_min=0.0,
+                                   hard_max=1.0)
+        self.Rcor = XSParameter(name, 'Rcor', 10.0, min=1.0,
+                                max=5000.0, hard_min=1.0,
+                                hard_max=5000.0, units='Rg')
+        self.logrout = XSParameter(name, 'logrout', -1.0, min=-1.0,
+                                   max=7.0, hard_min=-1.0,
+                                   hard_max=7.0, frozen=True,
+                                   units='(-selfg)')
+        self.redshift = mkRedshift(name, minval=0, maxval=1, lc=True)
+        self.color_cor = XSParameter(name, 'color_cor', 1.0, min=0.0,
+                                     max=1.0, hard_min=0.0,
+                                     hard_max=1.0, frozen=True,
+                                     units='0off/1on')
+
+        pars = (self.mass, self.dist, self.logmdot, self.Rin,
+                self.cosi, self.kTe_th, self.kTe_nt, self.Gamma_th,
+                self.Gamma_nt, self.frac_th, self.Rcor, self.logrout,
+                self.redshift, self.color_cor)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
 class XSstep(XSAdditiveModel):
     """The XSPEC step model: step function convolved with gaussian.
 
@@ -11115,6 +12046,49 @@ class XStapec(XSAdditiveModel):
         self.Redshift = mkRedshift(name)
 
         pars = (self.kT, self.kTi, self.Abundanc, self.Redshift)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.14.1")
+class XSvagauss(XSAdditiveModel):
+    """The XSPEC vagauss model: gaussian line profile in wavelength space with sigma in velocity
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.14.1 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line wavelength in Angstrom.
+    Sigma
+       The line width in km/s
+    norm
+       The total photon/cm^2/s in the line.
+
+    See Also
+    --------
+    XSagauss, XSzagauss, XSzvagauss
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVagauss.html
+
+    """
+
+    __function__ = "C_vagauss"
+
+    def __init__(self, name='vagauss'):
+        self.LineE = XSParameter(name, 'LineE', 10.0, min=0.0,
+                                 max=1000000.0, hard_min=0.0,
+                                 hard_max=1000000.0, units='A')
+        self.Sigma = XSParameter(name, 'Sigma', 100.0, min=0.0,
+                                 max=300000.0, hard_min=0.0,
+                                 hard_max=300000.0, units='km/s')
+
+        pars = (self.LineE, self.Sigma)
         XSAdditiveModel.__init__(self, name, pars)
 
 
@@ -11367,7 +12341,7 @@ class XSvcie(XSAdditiveModel):
     .. versionadded:: 4.16.1
        This model requires XSPEC 12.14.0 or later.
 
-    Parameters
+    Attributes
     ----------
     kT
         The plasma temperature in keV.
@@ -11494,6 +12468,10 @@ class XSvcph(XSAdditiveModel):
 
     The model is described at [1]_.
 
+    .. versionchanged:: 4.17.1
+       The default Redshift parameter has gone back to 0.1 to match
+       version 12.14.1 of XSPEC.
+
     .. versionchanged:: 4.16.1
        The switch parameter default has changed from 1 to 2 to match
        XSPEC 12.14.0 and the maximum value is now 3.
@@ -11564,7 +12542,7 @@ class XSvcph(XSAdditiveModel):
                               frozen=True)
         self.Ni = XSParameter(name, 'Ni', 1.0, 0., 1000., 0.0, 1000.0,
                               frozen=True)
-        self.Redshift = mkRedshift(name, minval=0, maxval=50)
+        self.Redshift = mkRedshift(name, default=0.1, minval=0, maxval=50)
         self.switch = mkswitch(name)
 
         pars = (self.peakT, self.He, self.C, self.N, self.O, self.Ne,
@@ -11775,6 +12753,49 @@ class XSvgadem(XSAdditiveModel):
         XSAdditiveModel.__init__(self, name, pars)
 
 
+@version_at_least("12.14.1")
+class XSvgaussian(XSAdditiveModel):
+    """The XSPEC vgaussian model: gaussian line profile with sigma in velocity
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.14.1 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy, in keV.
+    Sigma
+       The line width, in km/s.
+    norm
+       The total flux in the line (photon/cm^2/s).
+
+    See Also
+    --------
+    XSgaussian, XSzvgaussian
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVgauss.html
+
+    """
+
+    __function__ = "C_vgaussianLine"
+
+    def __init__(self, name='vgaussian'):
+        self.LineE = XSParameter(name, 'LineE', 6.5, min=0.0,
+                                 max=1000000.0, hard_min=0.0,
+                                 hard_max=1000000.0, units='keV')
+        self.Sigma = XSParameter(name, 'Sigma', 100.0, min=0.0,
+                                 max=300000.0, hard_min=0.0,
+                                 hard_max=300000.0, units='km/s')
+
+        pars = (self.LineE, self.Sigma)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
 class XSvgnei(XSAdditiveModel):
     """The XSPEC vgnei model: collisional plasma, non-equilibrium, temperature evolution.
 
@@ -11843,6 +12864,46 @@ class XSvgnei(XSAdditiveModel):
                 self.Ne, self.Mg, self.Si, self.S, self.Ar, self.Ca,
                 self.Fe, self.Ni, self.Tau, self.meankT,
                 self.Redshift)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.0")
+class XSvlorentz(XSAdditiveModel):
+    """The XSPEC vlorentz model: lorentz line profile with width in velocity.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+       Line energy in keV
+    Width
+       FWHM of line in km/s
+    norm
+       The flux, in photon/cm^2/s, in the line.
+
+    See Also
+    --------
+    XSlorentz, XSzvlorentz
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVlorentz.html
+
+    """
+
+    __function__ = "C_vlorentzianLine"
+
+    def __init__(self, name='vlorentz'):
+        self.LineE = XSParameter(name, 'LineE', 6.5, min=0.0, max=1000000.0, hard_min=0.0, hard_max=1000000.0, units='keV')
+        self.Width = XSParameter(name, 'Width', 10.0, min=0.0, max=10.0, hard_min=0.0, hard_max=20.0, units='km/s')
+
+        # norm parameter is automatically added by XSAdditiveModel
+        pars = (self.LineE, self.Width)
         XSAdditiveModel.__init__(self, name, pars)
 
 
@@ -12186,7 +13247,7 @@ class XSvoigt(XSAdditiveModel):
 
     See Also
     --------
-    XSgauss, XSlorentz
+    XSgauss, XSlorentz, XSvvoigt, XSzvoigt
 
     References
     ----------
@@ -12527,15 +13588,15 @@ class XSvvapec(XSAdditiveModel):
     Attributes
     ----------
     kT
-        The temperature of the plasma, in keV.
+       The temperature of the plasma, in keV.
     H, He, Li, Be, B, C, N, O, F, Ne, Na, Mg, Al, Si, P, S, Cl, Ar,
     K, Ca, Sc, Ti, V, Cr, Mn, Fe, Co, Ni, Cu, Zn
-        The abundance of the element in solar units.
+       The abundance of the element in solar units.
     Redshift
-        The redshift of the plasma.
+       The redshift of the plasma.
     norm
-        The normalization of the model: see [1]_ for an explanation
-        of the units.
+       The normalization of the model: see [1]_ for an explanation
+       of the units.
 
     See Also
     --------
@@ -12603,7 +13664,7 @@ class XSvvcie(XSAdditiveModel):
     .. versionadded:: 4.16.1
        This model requires XSPEC 12.14.0 or later.
 
-    Parameters
+    Attributes
     ----------
     kT
         The plasma temperature in keV.
@@ -13034,6 +14095,49 @@ class XSvvnpshock(XSAdditiveModel):
                 self.Ti, self.V, self.Cr, self.Mn, self.Fe, self.Co,
                 self.Ni, self.Cu, self.Zn, self.Tau_l, self.Tau_u,
                 self.Redshift)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.0")
+class XSvvoigt(XSAdditiveModel):
+    """The XSPEC vvoigt model: Voigt line profile with widths in km/s
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+       Line energy in keV.
+    Sigma
+       Gaussian line width in km/s.
+    Gamma
+       Lorentzian FWHM in km/s.
+    norm
+       The total emission (in photom/cm^2/s) in the line.
+
+    See Also
+    --------
+    XSvoigt, XSzvvoigt
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVvoigt.html
+
+    """
+
+    __function__ = "C_vvoigtLine"
+
+    def __init__(self, name='vvoigt'):
+        self.LineE = XSParameter(name, 'LineE', 6.5, min=0.0, max=1000000.0, hard_min=0.0, hard_max=1000000.0, units='keV')
+        self.Sigma = XSParameter(name, 'Sigma', 10.0, min=0.0, max=10.0, hard_min=0.0, hard_max=20.0, units='km/s')
+        self.Gamma = XSParameter(name, 'Gamma', 10.0, min=0.0, max=10.0, hard_min=0.0, hard_max=20.0, units='km/s')
+
+        # norm parameter is automatically added by XSAdditiveModel
+        pars = (self.LineE, self.Sigma, self.Gamma)
         XSAdditiveModel.__init__(self, name, pars)
 
 
@@ -13625,7 +14729,7 @@ class XSzagauss(XSAdditiveModel):
 
     See Also
     --------
-    XSagauss, XSgaussian, XSzgauss
+    XSagauss, XSgaussian, XSvagauss, XSzgauss, XSzvagauss
 
     References
     ----------
@@ -13678,6 +14782,85 @@ class XSzbbody(XSAdditiveModel):
         self.Redshift = mkRedshift(name)
 
         XSAdditiveModel.__init__(self, name, (self.kT, self.Redshift))
+        self.cache = 0
+
+
+@version_at_least("12.15.1")
+class XSzbfekblor(XSAdditiveModel):
+    """The XSPEC zbfekblor model: Fe Kbeta line at high resolution.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.19.0
+       This model requires XSPEC 12.15.1 or later.
+
+    Attributes
+    ----------
+    Velocity
+       The velocity broadening in km/s.
+    Redshift
+       The redshift of the component.
+    norm
+       The total emission (in photom/cm^2/s) in the line.
+
+    See Also
+    --------
+    XSbfekblor, XSfekblor, XSzbfeklor, XSzfekblor
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelFekblor.html
+
+    """
+
+    __function__ = "C_zbFeKbetafromFourLorentzians"
+
+    def __init__(self, name='zbfekblor'):
+        self.Velocity = mkVelocity(name)
+        self.Redshift = mkRedshift(name)
+
+        pars = (self.Velocity, self.Redshift)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.1")
+class XSzbfeklor(XSAdditiveModel):
+    """The XSPEC zbfeklor model: Fe Kalpha line at high resolution.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.19.0
+       This model requires XSPEC 12.15.1 or later.
+
+    Attributes
+    ----------
+    Velocity
+       The velocity broadening in km/s.
+    Redshift
+       The redshift of the component.
+    norm
+       The total emission (in photom/cm^2/s) in the line.
+
+    See Also
+    --------
+    XSbfeklor, XSfekblor, XSzbfekblor, XSzfeklor
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelFeklor.html
+
+    """
+
+    __function__ = "C_zbFeKfromSevenLorentzians"
+
+    def __init__(self, name='zbfeklor'):
+        self.Velocity = mkVelocity(name)
+        self.Redshift = mkRedshift(name)
+
+        pars = (self.Velocity, self.Redshift)
+        XSAdditiveModel.__init__(self, name, pars)
 
 
 class XSzbknpower(XSAdditiveModel):
@@ -13800,6 +14983,79 @@ class XSzcutoffpl(XSAdditiveModel):
         self.Redshift = mkRedshift(name)
 
         pars = (self.PhoIndex, self.HighECut, self.Redshift)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.1")
+class XSzfekblor(XSAdditiveModel):
+    """The XSPEC zfekblor model: Fe Kbeta line at high resolution.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.19.0
+       This model requires XSPEC 12.15.1 or later.
+
+    Attributes
+    ----------
+    Redshift
+       The redshift of the component.
+    norm
+       The total emission (in photom/cm^2/s) in the line.
+
+    See Also
+    --------
+    XSbfekblor, XSfekblor, XSzbfekblor, XSzfeklor
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelFekblor.html
+
+    """
+
+    __function__ = "C_zFeKbetafromFourLorentzians"
+
+    def __init__(self, name='zfekblor'):
+        self.Redshift = mkRedshift(name)
+
+        pars = (self.Redshift,)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.0")
+class XSzfeklor(XSAdditiveModel):
+    """The XSPEC zfeklor model: Fe Kalpha line at high resolution.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    Redshift
+       The redshift of the component.
+    norm
+       The total emission (in photom/cm^2/s) in the line.
+
+    See Also
+    --------
+    XSbfeklor, XSfeklor, XSzbfeklor, XSzfekblor
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelFeklor.html
+
+    """
+
+    __function__ = "C_zFeKfromSevenLorentzians"
+
+    def __init__(self, name='zfeklor'):
+        self.Redshift = XSParameter(name, 'Redshift', 0.0, min=-0.999, max=10.0, hard_min=-0.999, hard_max=10.0, frozen=True)
+
+        # norm parameter is automatically added by XSAdditiveModel
+        pars = (self.Redshift,)
         XSAdditiveModel.__init__(self, name, pars)
 
 
@@ -13967,6 +15223,52 @@ class XSzlogpar(XSAdditiveModel):
         XSAdditiveModel.__init__(self, name, pars)
 
 
+@version_at_least("12.15.0")
+class XSzlorentz(XSAdditiveModel):
+    """The XSPEC zlorentz model: lorentz line profile.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+        The line energy, in keV.
+    Width
+        The FWHM of the line, in keV.
+    Redshift
+        The redshift of the line.
+    norm
+        The flux in the line, in units of photon/cm^2/s.
+
+    See Also
+    --------
+    XSlorentz, XSzvlorentz
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelLorentz.html
+
+    """
+
+    __function__ = "C_zlorentzianLine"
+
+    def __init__(self, name='zlorentz'):
+        self.LineE = XSParameter(name, 'LineE', 6.5, min=0.0, max=1e6,
+                                 hard_min=0.0, hard_max=1e6, units='keV')
+        self.Width = XSParameter(name, 'Width', 0.01, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='keV')
+        self.Redshift = XSParameter(name, 'Redshift', 0.0, min=-0.999, max=10.0,
+                                    hard_min=-0.999, hard_max=10.0, frozen=True)
+
+        # norm parameter is automatically added by XSAdditiveModel
+        pars = (self.LineE, self.Width, self.Redshift)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
 class XSzpowerlw(XSAdditiveModel):
     """The XSPEC zpowerlw model: redshifted power law photon spectrum.
 
@@ -14001,6 +15303,245 @@ class XSzpowerlw(XSAdditiveModel):
         self.Redshift = mkRedshift(name)
 
         XSAdditiveModel.__init__(self, name, (self.PhoIndex, self.Redshift))
+
+
+@version_at_least("12.14.1")
+class XSzvagauss(XSAdditiveModel):
+    """The XSPEC zvagauss model: gaussian line profile in wavelength space with sigma in velocity
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.14.1 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line wavelength in Angstrom.
+    Sigma
+       The line width in km/s
+    Redshift
+        The redshift of the line.
+    norm
+       The total photon/cm^2/s in the line.
+
+    See Also
+    --------
+    XSagauss, XSvagauss, XSzagauss
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVagauss.html
+
+    """
+
+    __function__ = "C_zvagauss"
+
+    def __init__(self, name='zvagauss'):
+        self.LineE = XSParameter(name, 'LineE', 10.0, min=0.0,
+                                 max=1000000.0, hard_min=0.0,
+                                 hard_max=1000000.0, units='A')
+        self.Sigma = XSParameter(name, 'Sigma', 100.0, min=0.0,
+                                 max=300000.0, hard_min=0.0,
+                                 hard_max=300000.0, units='km/s')
+        self.Reshift = mkRedshift(name)
+
+        pars = (self.LineE, self.Sigma, self.Redshift)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.14.1")
+class XSzvgaussian(XSAdditiveModel):
+    """The XSPEC zvgaussian model: gaussian line profile with sigma in velocity
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.14.1 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy, in keV.
+    Sigma
+       The line width, in km/s.
+    Redshift
+       The source redshift.
+    norm
+       The total flux in the line (photon/cm^2/s).
+
+    See Also
+    --------
+    XSvgaussian, XSzgauss
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVgauss.html
+
+    """
+
+    __function__ = "C_zvgaussianLine"
+
+    def __init__(self, name='zvgaussian'):
+        self.LineE = XSParameter(name, 'LineE', 6.5, min=0.0,
+                                 max=1000000.0, hard_min=0.0,
+                                 hard_max=1000000.0, units='keV')
+        self.Sigma = XSParameter(name, 'Sigma', 100.0, min=0.0,
+                                 max=300000.0, hard_min=0.0,
+                                 hard_max=300000.0, units='km/s')
+        self.Redshift = mkRedshift(name)
+
+        pars = (self.LineE, self.Sigma, self.Redshift)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.0")
+class XSzvlorentz(XSAdditiveModel):
+    """The XSPEC zvlorentz model: lorentz line profile with width in velocity.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+       Line energy in keV
+    Width
+       FWHM of line in km/s
+    Redshift
+       The redshift of the line.
+    norm
+       The flux, in photon/cm^2/s, in the line.
+
+    See Also
+    --------
+    XSvlorentz, XSzlorentz
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVlorentz.html
+
+    """
+
+    __function__ = "C_zvlorentzianLine"
+
+    def __init__(self, name='zvlorentz'):
+        self.LineE = XSParameter(name, 'LineE', 6.5, min=0.0, max=1e6,
+                                 hard_min=0.0, hard_max=1e6, units='keV')
+        self.Width = XSParameter(name, 'Width', 10.0, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='km/s')
+        self.Redshift = XSParameter(name, 'Redshift', 0.0, min=-0.999, max=10.0,
+                                    hard_min=-0.999, hard_max=10.0, frozen=True)
+
+        # norm parameter is automatically added by XSAdditiveModel
+        pars = (self.LineE, self.Width, self.Redshift)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+
+@version_at_least("12.15.0")
+class XSzvoigt(XSAdditiveModel):
+    """The XSPEC zvoigt model: Voigt line profile.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy, in keV.
+    Sigma
+       The gaussian line width, in keV.
+    Gamma
+       The lorentzian FWHM line width, in keV.
+    Redshift
+       The redshift of the line.
+    norm
+       The flux in the line, in units of photon/cm^2/s.
+
+    See Also
+    --------
+    XSvoigt, XSzvvoigt
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVoigt.html
+
+    """
+
+    __function__ = "C_zvoigtLine"
+
+    def __init__(self, name='zvoigt'):
+        self.LineE = XSParameter(name, 'LineE', 6.5, min=0.0, max=1e6,
+                                 hard_min=0.0, hard_max=1e6, units='keV')
+        self.Sigma = XSParameter(name, 'Sigma', 0.01, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='keV')
+        self.Gamma = XSParameter(name, 'Gamma', 0.01, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='keV')
+        self.Redshift = XSParameter(name, 'Redshift', 0.0, min=-0.999, max=10.0,
+                                    hard_min=-0.999, hard_max=10.0, frozen=True)
+
+        # norm parameter is automatically added by XSAdditiveModel
+        pars = (self.LineE, self.Sigma, self.Gamma, self.Redshift)
+        XSAdditiveModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.0")
+class XSzvvoigt(XSAdditiveModel):
+    """The XSPEC zvvoigt model: Voigt line profile with widths in km/s.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+       Line energy in keV.
+    Sigma
+       Gaussian line width in km/s.
+    Gamma
+       Lorentzian FWHM in km/s.
+    Redshift
+       The line redshift.
+    norm
+       The total emission (in photom/cm^2/s) in the line.
+
+    See Also
+    --------
+    XSvvoigt, XSzvoigt
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVvoigt.html
+
+    """
+
+    __function__ = "C_zvvoigtLine"
+
+    def __init__(self, name='zvvoigt'):
+        self.LineE = XSParameter(name, 'LineE', 6.5, min=0.0, max=1e6,
+                                 hard_min=0.0, hard_max=1e6, units='keV')
+        self.Sigma = XSParameter(name, 'Sigma', 10.0, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='km/s')
+        self.Gamma = XSParameter(name, 'Gamma', 10.0, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='km/s')
+        self.Redshift = XSParameter(name, 'Redshift', 0.0, min=-0.999, max=10.0,
+                                    hard_min=-0.999, hard_max=10.0, frozen=True)
+
+        # norm parameter is automatically added by XSAdditiveModel
+        pars = (self.LineE, self.Sigma, self.Gamma, self.Redshift)
+        XSAdditiveModel.__init__(self, name, pars)
 
 
 class XSabsori(XSMultiplicativeModel):
@@ -14309,7 +15850,11 @@ class XSgabs(XSMultiplicativeModel):
         The line width (sigma), in keV.
     Strength
         The line depth, in keV. The optical depth at the line center is
-        Strength / (sqrt(2 pi) * Sigma).
+        Strength / Sigma / sqrt(2 pi).
+
+    See Also
+    --------
+    XSvgabs, XSzgabs
 
     References
     ----------
@@ -14689,6 +16234,49 @@ class XSlog10con(XSMultiplicativeModel):
         XSMultiplicativeModel.__init__(self, name, (self.log10fac, ))
 
 
+@version_at_least("12.15.0")
+class XSlorabs(XSMultiplicativeModel):
+    """The XSPEC lorabs model: lorentzian absorption line.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy in keV.
+    Width
+       The line width (FWHM) in keV.
+    Strength
+       The line depth in keV.
+
+    See Also
+    --------
+    XSvlorabs, XSzlorabs
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelLorabs.html
+
+    """
+
+    __function__ = "C_lorentzianAbsorptionLine"
+
+    def __init__(self, name='lorabs'):
+        self.LineE = XSParameter(name, 'LineE', 1.0, min=0.0, max=1e6,
+                                 hard_min=0.0, hard_max=1e6, units='keV')
+        self.Width = XSParameter(name, 'Width', 0.01, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='keV')
+        self.Strength = XSParameter(name, 'Strength', 1.0, min=0.0,
+                                    max=1e6, hard_min=0.0, hard_max=1e6, units='keV')
+
+        pars = (self.LineE, self.Width, self.Strength)
+        XSMultiplicativeModel.__init__(self, name, pars)
+
+
 class XSlyman(XSMultiplicativeModel):
     """The XSPEC lyman model: Voigt absorption profiles for H I or He II Lyman series.
 
@@ -14920,7 +16508,7 @@ class XSpwab(XSMultiplicativeModel):
 
     """
 
-    __function__ = "C_xspwab"
+    __function__ = "xspwab" if equal_or_greater_than("12.15.1") else "C_xspwab"
 
     def __init__(self, name='pwab'):
         self.nHmin = XSParameter(name, 'nHmin', 1., 1.e-7, 1.e5, 1e-7, 1e6, units='10^22 atoms / cm^2')
@@ -15652,6 +17240,140 @@ class XSvarabs(XSMultiplicativeModel):
         XSMultiplicativeModel.__init__(self, name, (self.H, self.He, self.C, self.N, self.O, self.Ne, self.Na, self.Mg, self.Al, self.Si, self.S, self.Cl, self.Ar, self.Ca, self.Cr, self.Fe, self.Co, self.Ni))
 
 
+@version_at_least("12.14.1")
+class XSvgabs(XSMultiplicativeModel):
+    """The XSPEC vgabs model: gaussian absorption line with sigma in km/s
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.14.1 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy in keV.
+    Sigma
+       The line width in km/s.
+    Strength
+       The line depth in keV. The optical depth at the line center is
+       Strength / (Sigma / c) / sqrt(2 * pi).
+
+    See Also
+    --------
+    XSzvgabs
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVgabs.html
+
+    """
+
+    __function__ = "C_vgaussianAbsorptionLine"
+
+    def __init__(self, name='vgabs'):
+        self.LineE = XSParameter(name, 'LineE', 1.0, min=0.0,
+                                 max=1000000.0, hard_min=0.0,
+                                 hard_max=1000000.0, units='keV')
+        self.Sigma = XSParameter(name, 'Sigma', 100.0, min=0.0,
+                                 max=300000.0, hard_min=0.0,
+                                 hard_max=300000.0, units='km/s')
+        self.Strength = XSParameter(name, 'Strength', 1.0, min=0.0,
+                                    max=1000000.0, hard_min=0.0,
+                                    hard_max=1000000.0, units='keV')
+
+        pars = (self.LineE, self.Sigma, self.Strength)
+        XSMultiplicativeModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.0")
+class XSvlorabs(XSMultiplicativeModel):
+    """The XSPEC vlorabs model: lorentzian absorption line with width in km/s.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy in keV.
+    Width
+       The line width (FWHM) in km/s.
+    Strength
+       The line depth in keV.
+
+    See Also
+    --------
+    XSlorabs, XSzvlorabs
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVlorabs.html
+
+    """
+
+    __function__ = "C_vlorentzianAbsorptionLine"
+
+    def __init__(self, name='vlorabs'):
+        self.LineE = XSParameter(name, 'LineE', 1.0, min=0.0, max=1e6, hard_min=0.0, hard_max=1e6, units='km/s')
+        self.Width = XSParameter(name, 'Width', 10.0, min=0.0, max=10.0, hard_min=0.0, hard_max=20.0, units='km/s')
+        self.Strength = XSParameter(name, 'Strength', 1.0, min=0.0, max=1e6, hard_min=0.0, hard_max=1e6, units='keV')
+
+        pars = (self.LineE, self.Width, self.Strength)
+        XSMultiplicativeModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.0")
+class XSvoigtabs(XSMultiplicativeModel):
+    """The XSPEC voigtabs model: voigt absorption line.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy in keV.
+    Sigma
+       The gaussian line width in keV.
+    Width
+       The lorentzian line width (FWHM) in keV.
+    Strength
+       The line depth in keV.
+
+    See Also
+    --------
+    XSvvoigtabs, XSzvoigtabs
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVoigtabs.html
+
+    """
+
+    __function__ = "C_voigtAbsorptionLine"
+
+    def __init__(self, name='voigtabs'):
+        self.LineE = XSParameter(name, 'LineE', 1.0, min=0.0, max=1e6,
+                                 hard_min=0.0, hard_max=1e6, units='km/s')
+        self.Sigma = XSParameter(name, 'Sigma', 0.01, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='keV')
+        self.Width = XSParameter(name, 'Width', 0.01, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='keV')
+        self.Strength = XSParameter(name, 'Strength', 1.0, min=0.0, max=1e6,
+                                    hard_min=0.0, hard_max=1e6, units='keV')
+
+        pars = (self.LineE, self.Sigma, self.Width, self.Strength)
+        XSMultiplicativeModel.__init__(self, name, pars)
+
+
 class XSvphabs(XSMultiplicativeModel):
     """The XSPEC vphabs model: photoelectric absorption.
 
@@ -15703,6 +17425,53 @@ class XSvphabs(XSMultiplicativeModel):
         self.Co = XSParameter(name, 'Co', 1., 0., 1000., 0.0, 1000, frozen=True)
         self.Ni = XSParameter(name, 'Ni', 1., 0., 1000., 0.0, 1000, frozen=True)
         XSMultiplicativeModel.__init__(self, name, (self.nH, self.He, self.C, self.N, self.O, self.Ne, self.Na, self.Mg, self.Al, self.Si, self.S, self.Cl, self.Ar, self.Ca, self.Cr, self.Fe, self.Co, self.Ni))
+
+
+@version_at_least("12.15.0")
+class XSvvoigtabs(XSMultiplicativeModel):
+    """The XSPEC vvoigtabs model: voigt absorption line with widths in km/s.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy in keV.
+    Sigma
+       The gaussian line width in km/s.
+    Width
+       The lorentzian line width (FWHM) in km/s.
+    Strength
+       The line depth in keV.
+
+    See Also
+    --------
+    XSvoigtabs, XSzvvoigtabs
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVvoigtabs.html
+
+    """
+
+    __function__ = "C_vvoigtAbsorptionLine"
+
+    def __init__(self, name='vvoigtabs'):
+        self.LineE = XSParameter(name, 'LineE', 1.0, min=0.0, max=1e6,
+                                 hard_min=0.0, hard_max=1e6, units='km/s')
+        self.Sigma = XSParameter(name, 'Sigma', 10.0, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='km/s')
+        self.Width = XSParameter(name, 'Width', 10.0, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='km/s')
+        self.Strength = XSParameter(name, 'Strength', 1.0, min=0.0, max=1e6,
+                                    hard_min=0.0, hard_max=1e6, units='keV')
+
+        pars = (self.LineE, self.Sigma, self.Width, self.Strength)
+        XSMultiplicativeModel.__init__(self, name, pars)
 
 
 class XSwabs(XSMultiplicativeModel):
@@ -15992,6 +17761,106 @@ class XSzedge(XSMultiplicativeModel):
         XSMultiplicativeModel.__init__(self, name, pars)
 
 
+@version_at_least("12.14.1")
+class XSzgabs(XSMultiplicativeModel):
+    """The XSPEC zgabs model: gaussian absorption line.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.14.1 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy in keV.
+    Sigma
+       The line width in keV.
+    Strength
+       The line depth in keV. The optical depth at the line center is
+       Strength / Sigma / sqrt(2 * pi).
+    Redshift
+       The redshift of the source.
+
+    See Also
+    --------
+    XSgabs, XSzvgabs
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelGabs.html
+
+    """
+
+    __function__ = "C_zgaussianAbsorptionLine"
+
+    def __init__(self, name='zgabs'):
+        self.LineE = XSParameter(name, 'LineE', 1.0, min=0.0,
+                                 max=1000000.0, hard_min=0.0,
+                                 hard_max=1000000.0, units='keV')
+        self.Sigma = XSParameter(name, 'Sigma', 0.01, min=0.0,
+                                 max=10.0, hard_min=0.0,
+                                 hard_max=20.0, units='keV')
+        self.Strength = XSParameter(name, 'Strength', 1.0, min=0.0,
+                                    max=1000000.0, hard_min=0.0,
+                                    hard_max=1000000.0, units='keV')
+        self.Redshift = mkRedshift(name)
+
+        pars = (self.LineE, self.Sigma, self.Strength, self.Redshift)
+        XSMultiplicativeModel.__init__(self, name, pars)
+
+
+@version_at_least("12.14.1")
+class XSzvgabs(XSMultiplicativeModel):
+    """The XSPEC zvgabs model: gaussian absorption line with sigma in km/s
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.14.1 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy in keV.
+    Sigma
+       The line width in km/s.
+    Strength
+       The line depth in keV. The optical depth at the line center is
+       Strength / (Sigma / c) / sqrt(2 * pi).
+    Redshift
+       The redshift of the source.
+
+    See Also
+    --------
+    XSvgabs, XSzgabs
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVgabs.html
+
+    """
+
+    __function__ = "C_zvgaussianAbsorptionLine"
+
+    def __init__(self, name='zvgabs'):
+        self.LineE = XSParameter(name, 'LineE', 1.0, min=0.0,
+                                 max=1000000.0, hard_min=0.0,
+                                 hard_max=1000000.0, units='keV')
+        self.Sigma = XSParameter(name, 'Sigma', 100.0, min=0.0,
+                                 max=300000.0, hard_min=0.0,
+                                 hard_max=300000.0, units='km/s')
+        self.Strength = XSParameter(name, 'Strength', 1.0, min=0.0,
+                                    max=1000000.0, hard_min=0.0,
+                                    hard_max=1000000.0, units='keV')
+        self.Redshift = mkRedshift(name)
+
+        pars = (self.LineE, self.Sigma, self.Strength, self.Redshift)
+        XSMultiplicativeModel.__init__(self, name, pars)
+
+
 class XSzhighect(XSMultiplicativeModel):
     """The XSPEC zhighect model: high-energy cutoff.
 
@@ -16066,6 +17935,49 @@ class XSzigm(XSMultiplicativeModel):
         XSMultiplicativeModel.__init__(self, name, (self.redshift, self.model, self.lyman_limit))
 
 
+@version_at_least("12.15.0")
+class XSzlorabs(XSMultiplicativeModel):
+    """The XSPEC zlorabs model: lorentzian absorption line.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy in keV.
+    Width
+       The line width (FWHM) in keV.
+    Strength
+       The line depth in keV.
+    Redshift
+       The line redshift.
+
+    See Also
+    --------
+    XSlorabs, XSzvlorabs
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelLorabs.html
+
+    """
+
+    __function__ = "C_zlorentzianAbsorptionLine"
+
+    def __init__(self, name='zlorabs'):
+        self.LineE = XSParameter(name, 'LineE', 1.0, min=0.0, max=1e6, hard_min=0.0, hard_max=1e6, units='km/s')
+        self.Width = XSParameter(name, 'Width', 0.01, min=0.0, max=10.0, hard_min=0.0, hard_max=20.0, units='keV')
+        self.Strength = XSParameter(name, 'Strength', 1.0, min=0.0, max=1e6, hard_min=0.0, hard_max=1e6, units='keV')
+        self.Redshift = XSParameter(name, 'Redshift', 0.0, min=-0.999, max=10.0, hard_min=-0.999, hard_max=10.0, frozen=True)
+
+        pars = (self.LineE, self.Width, self.Strength, self.Redshift)
+        XSMultiplicativeModel.__init__(self, name, pars)
+
+
 class XSzpcfabs(XSMultiplicativeModel):
     """The XSPEC zpcfabs model: partial covering fraction absorption.
 
@@ -16138,6 +18050,155 @@ class XSzphabs(XSMultiplicativeModel):
         self.Redshift = mkRedshift(name)
 
         pars = (self.nH, self.redshift)
+        XSMultiplicativeModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.0")
+class XSzvlorabs(XSMultiplicativeModel):
+    """The XSPEC zvlorabs model: lorentzian absorption line with width in km/s.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy in keV.
+    Width
+       The line width (FWHM) in km/s.
+    Strength
+       The line depth in keV.
+    Redshift
+       The line redshift.
+
+    See Also
+    --------
+    XSvlorabs, XSzlorabs
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVlorabs.html
+
+    """
+
+    __function__ = "C_zvlorentzianAbsorptionLine"
+
+    def __init__(self, name='zvlorabs'):
+        self.LineE = XSParameter(name, 'LineE', 1.0, min=0.0, max=1e6,
+                                 hard_min=0.0, hard_max=1e6, units='km/s')
+        self.Width = XSParameter(name, 'Width', 10.0, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='km/s')
+        self.Strength = XSParameter(name, 'Strength', 1.0, min=0.0, max=1e6,
+                                    hard_min=0.0, hard_max=1e6, units='keV')
+        self.Redshift = XSParameter(name, 'Redshift', 0.0, min=-0.999, max=10.0,
+                                    hard_min=-0.999, hard_max=10.0, frozen=True)
+
+        pars = (self.LineE, self.Width, self.Strength, self.Redshift)
+        XSMultiplicativeModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.0")
+class XSzvoigtabs(XSMultiplicativeModel):
+    """The XSPEC zvoigtabs model: voigt absorption line.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy in keV.
+    Sigma
+       The gaussian line width in keV.
+    Width
+       The lorentzian line width (FWHM) in keV.
+    Strength
+       The line depth in keV.
+    Redshift
+       The redshift of the line.
+
+    See Also
+    --------
+    XSvoigtabs, XSzvvoigtabs
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVoigtabs.html
+
+    """
+
+    __function__ = "C_zvoigtAbsorptionLine"
+
+    def __init__(self, name='zvoigtabs'):
+        self.LineE = XSParameter(name, 'LineE', 1.0, min=0.0, max=1e6,
+                                 hard_min=0.0, hard_max=1e6, units='km/s')
+        self.Sigma = XSParameter(name, 'Sigma', 0.01, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='keV')
+        self.Width = XSParameter(name, 'Width', 0.01, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='keV')
+        self.Strength = XSParameter(name, 'Strength', 1.0, min=0.0, max=1e6,
+                                    hard_min=0.0, hard_max=1e6, units='keV')
+        self.Redshift = XSParameter(name, 'Redshift', 0.0, min=-0.999, max=10.0,
+                                    hard_min=-0.999, hard_max=10.0, frozen=True)
+
+        pars = (self.LineE, self.Sigma, self.Width, self.Strength, self.Redshift)
+        XSMultiplicativeModel.__init__(self, name, pars)
+
+
+@version_at_least("12.15.0")
+class XSzvvoigtabs(XSMultiplicativeModel):
+    """The XSPEC zvvoigtabs model: voigt absorption line with widths in km/s.
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    LineE
+       The line energy in keV.
+    Sigma
+       The gaussian line width in km/s.
+    Width
+       The lorentzian line width (FWHM) in km/s.
+    Strength
+       The line depth in keV.
+    Redshift
+       The line redshift.
+
+    See Also
+    --------
+    XSvvoigtabs, XSzvoigtabs
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelVvoigtabs.html
+
+    """
+
+    __function__ = "C_zvvoigtAbsorptionLine"
+
+    def __init__(self, name='zvvoigtabs'):
+        self.LineE = XSParameter(name, 'LineE', 1.0, min=0.0, max=1e6,
+                                 hard_min=0.0, hard_max=1e6, units='km/s')
+        self.Sigma = XSParameter(name, 'Sigma', 10.0, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='km/s')
+        self.Width = XSParameter(name, 'Width', 10.0, min=0.0, max=10.0,
+                                 hard_min=0.0, hard_max=20.0, units='km/s')
+        self.Strength = XSParameter(name, 'Strength', 1.0, min=0.0, max=1e6,
+                                    hard_min=0.0, hard_max=1e6, units='keV')
+        self.Redshift = XSParameter(name, 'Redshift', 0.0, min=-0.999, max=10.0,
+                                    hard_min=-0.999, hard_max=10.0, frozen=True)
+
+        pars = (self.LineE, self.Sigma, self.Width, self.Strength, self.Redshift)
         XSMultiplicativeModel.__init__(self, name, pars)
 
 
@@ -16716,14 +18777,12 @@ class XSclumin(XSConvolutionKernel):
         XSConvolutionKernel.__init__(self, name, pars)
 
 
-@version_at_least("12.13.0")
 class XScglumin(XSConvolutionKernel):
     """The XSPEC cglumin convolution model: calculate luminosity
 
     The model is described at [1]_.
 
     .. versionadded:: 4.15.1
-       This model requires XSPEC 12.13.0 or later.
 
     Attributes
     ----------
@@ -16748,8 +18807,6 @@ class XScglumin(XSConvolutionKernel):
     See [1]_ for the meaning and restrictions, in particular the
     necessity of freezing the amplitude, or normalization, of the
     emission component (or components) at 1.
-
-    This model is only available when used with XSPEC 12.13.0 or later.
 
     References
     ----------
@@ -17418,6 +19475,52 @@ class XSrfxconv(XSConvolutionKernel):
         XSConvolutionKernel.__init__(self, name, pars)
 
 
+@version_at_least("12.15.0")
+class XSrgsext(XSConvolutionKernel):
+    """The XSPEC rgsext convolution model: convolve an RGS spectrum for extended emission
+
+    The model is described at [1]_.
+
+    .. versionadded:: 4.17.1
+       This model requires XSPEC 12.15.0 or later.
+
+    Attributes
+    ----------
+    order
+        The order, which must be -1 to -3 inclusive.
+    factor
+        additional smoothing factor (1 means no change)
+
+    See Also
+    --------
+    XSrgsxsrc
+
+    Notes
+    -----
+    Unlike XSPEC, the convolution model is applied directly to the model, or
+    models, rather than using the multiplication symbol.
+
+    The ``set_xsxset`` function must be used to set the RGS_XSOURCE_FILE
+    value to point to a file as described in [1]_. There is currently no
+    support for reading in data from the XFLT keywords.
+
+    References
+    ----------
+
+    .. [1] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSmodelRgsext.html
+
+    """
+
+    __function__ = "C_rgsExtendedSource"
+
+    def __init__(self, name='rgsext'):
+        self.order = XSParameter(name, 'order', -1.0, min=-3.0, max=-1.0, hard_min=-3.0, hard_max=-1.0, frozen=True)
+        self.factor = XSParameter(name, 'factor', 1.0, min=1e-06, max=1000000.0, hard_min=1e-06, hard_max=1000000.0, frozen=True)
+
+        pars = (self.order, self.factor)
+        XSConvolutionKernel.__init__(self, name, pars)
+
+
 class XSrgsxsrc(XSConvolutionKernel):
     """The XSPEC rgsxsrc convolution model: convolve an RGS spectrum for extended emission.
 
@@ -17430,13 +19533,18 @@ class XSrgsxsrc(XSConvolutionKernel):
     order
         The order, which must be -1 to -3 inclusive.
 
+    See Also
+    --------
+    XSrgsext
+
     Notes
     -----
     Unlike XSPEC, the convolution model is applied directly to the model, or
     models, rather than using the multiplication symbol.
 
     The ``set_xsxset`` function must be used to set the RGS_XSOURCE_FILE
-    value to point to a file as described in [1]_.
+    value to point to a file as described in [1]_. There is currently no
+    support for reading in data from the XFLT keywords.
 
     References
     ----------
@@ -17445,7 +19553,7 @@ class XSrgsxsrc(XSConvolutionKernel):
 
     """
 
-    _calc = _xspec.rgsxsrc
+    __function__ = "C_rgsxsrc" if equal_or_greater_than("12.15.0") else "rgsxsrc"
 
     def __init__(self, name='xsrgsxsrc'):
         self.order = XSParameter(name, 'order', -1.0, min=-3.0, max=-1,
@@ -17503,14 +19611,6 @@ class XSthcomp(XSConvolutionKernel):
     The model is described at [1]_.
 
     .. versionadded:: 4.12.2
-
-    .. note:: Parameter renames in XSPEC 12.11.1
-
-       In XSPEC 12.11.1 the parameters are now called ``Gamma_tau`` and
-       ``cov_frac`` rather than ``gamma_tau`` and ``FracSctr``. The case of
-       ``Gamma_tau`` does not matter for Sherpa, but the scattering-fraction
-       parameter has been renamed (with an alias in place for users used to
-       the XSPEC 12.11.0 names).
 
     Attributes
     ----------

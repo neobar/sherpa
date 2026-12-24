@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2019 - 2024
+#  Copyright (C) 2019-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -221,7 +221,7 @@ def change_fit(idval):
 def check_example(idval, xlabel='x'):
     """Check that the data plot has not changed"""
 
-    dplot = ui.get_data_plot(id=idval, recalc=False)
+    dplot = ui.get_data_plot(id=idval, recalc=False, copy=False)
 
     assert dplot.xlabel == xlabel
     assert dplot.ylabel == 'y'
@@ -240,7 +240,7 @@ def check_example_changed(idval, xlabel='x'):
     Assumes change_example has been called
     """
 
-    dplot = ui.get_data_plot(id=idval, recalc=False)
+    dplot = ui.get_data_plot(id=idval, recalc=False, copy=False)
 
     assert dplot.xlabel == xlabel
     assert dplot.ylabel == 'y'
@@ -268,7 +268,7 @@ def check_model_plot(plot, title='Model', xlabel='x', modelval=35):
 def check_model(idval, xlabel='x'):
     """Check that the model plot has not changed"""
 
-    mplot = ui.get_model_plot(id=idval, recalc=False)
+    mplot = ui.get_model_plot(id=idval, recalc=False, copy=False)
     check_model_plot(mplot, title='Model', xlabel=xlabel)
 
 
@@ -278,14 +278,14 @@ def check_model_changed(idval, xlabel='x'):
     Assumes change_model has been called
     """
 
-    mplot = ui.get_model_plot(id=idval, recalc=False)
+    mplot = ui.get_model_plot(id=idval, recalc=False, copy=False)
     check_model_plot(mplot, title='Model', xlabel=xlabel, modelval=41)
 
 
 def check_source(idval):
     """Check that the source plot has not changed"""
 
-    splot = ui.get_source_plot(id=idval, recalc=False)
+    splot = ui.get_source_plot(id=idval, recalc=False, copy=False)
     check_model_plot(splot, title='Source')
 
 
@@ -295,14 +295,14 @@ def check_source_changed(idval):
     Assumes change_model has been called
     """
 
-    splot = ui.get_source_plot(id=idval, recalc=False)
+    splot = ui.get_source_plot(id=idval, recalc=False, copy=False)
     check_model_plot(splot, title='Source', modelval=41)
 
 
 def check_resid(idval, title='Residuals for example'):
     """Check that the resid plot has not changed"""
 
-    rplot = ui.get_resid_plot(id=idval, recalc=False)
+    rplot = ui.get_resid_plot(id=idval, recalc=False, copy=False)
     assert rplot.xlabel == 'x'
     assert rplot.ylabel == 'Data - Model'
     assert rplot.title == title
@@ -318,7 +318,7 @@ def check_resid_changed(idval, title='Residuals for example'):
     Assumes that change_model has been called
     """
 
-    rplot = ui.get_resid_plot(id=idval, recalc=False)
+    rplot = ui.get_resid_plot(id=idval, recalc=False, copy=False)
     assert rplot.xlabel == 'x'
     assert rplot.ylabel == 'Data - Model'
     assert rplot.title == title
@@ -334,7 +334,7 @@ def check_resid_changed2(idval, title='Residuals for example'):
     Assumes that change_example and change_model has been called
     """
 
-    rplot = ui.get_resid_plot(id=idval, recalc=False)
+    rplot = ui.get_resid_plot(id=idval, recalc=False, copy=False)
     assert rplot.xlabel == 'x'
     assert rplot.ylabel == 'Data - Model'
     assert rplot.title == title
@@ -347,7 +347,7 @@ def check_resid_changed2(idval, title='Residuals for example'):
 def check_ratio(idval, title='Ratio of Data to Model for example'):
     """Check that the ratio plot has not changed"""
 
-    rplot = ui.get_ratio_plot(id=idval, recalc=False)
+    rplot = ui.get_ratio_plot(id=idval, recalc=False, copy=False)
     assert rplot.xlabel == 'x'
     assert rplot.ylabel == 'Data / Model'
     assert rplot.title == title
@@ -364,7 +364,7 @@ def check_ratio_changed(idval):
     Assumes that change_example has been called
     """
 
-    rplot = ui.get_ratio_plot(id=idval, recalc=False)
+    rplot = ui.get_ratio_plot(id=idval, recalc=False, copy=False)
     assert rplot.xlabel == 'x'
     assert rplot.ylabel == 'Data / Model'
     assert rplot.title == 'Ratio of Data to Model for example'
@@ -381,7 +381,7 @@ def check_ratio_changed2(idval, title='Ratio of Data to Model for example'):
     Assumes that change_example and change_model has been called
     """
 
-    rplot = ui.get_ratio_plot(id=idval, recalc=False)
+    rplot = ui.get_ratio_plot(id=idval, recalc=False, copy=False)
     assert rplot.xlabel == 'x'
     assert rplot.ylabel == 'Data / Model'
     assert rplot.title == title
@@ -395,7 +395,7 @@ def check_ratio_changed2(idval, title='Ratio of Data to Model for example'):
 def check_delchi(idval, title='Sigma Residuals for example'):
     """Check that the delchi plot has not changed"""
 
-    rplot = ui.get_delchi_plot(id=idval, recalc=False)
+    rplot = ui.get_delchi_plot(id=idval, recalc=False, copy=False)
     assert rplot.xlabel == 'x'
     assert rplot.ylabel == 'Sigma'
     assert rplot.title == title
@@ -414,7 +414,7 @@ def check_delchi_changed(idval, title='Sigma Residuals for example'):
     Assumes that change_example has been called
     """
 
-    rplot = ui.get_delchi_plot(id=idval, recalc=False)
+    rplot = ui.get_delchi_plot(id=idval, recalc=False, copy=False)
     assert rplot.xlabel == 'x'
     assert rplot.ylabel == 'Sigma'
     assert rplot.title == title
@@ -433,7 +433,7 @@ def check_delchi_changed2(idval, title='Sigma Residuals for example'):
     Assumes that change_example and change_model has been called
     """
 
-    rplot = ui.get_delchi_plot(id=idval, recalc=False)
+    rplot = ui.get_delchi_plot(id=idval, recalc=False, copy=False)
     assert rplot.xlabel == 'x'
     assert rplot.ylabel == 'Sigma'
     assert rplot.title == title
@@ -449,7 +449,7 @@ def check_delchi_changed2(idval, title='Sigma Residuals for example'):
 def check_chisqr(idval):
     """Check that the chisqr plot has not changed"""
 
-    rplot = ui.get_chisqr_plot(id=idval, recalc=False)
+    rplot = ui.get_chisqr_plot(id=idval, recalc=False, copy=False)
     assert rplot.xlabel == 'x'
     assert rplot.ylabel == '$\\chi^2$'
     assert rplot.title == '$\\chi^2$ for example'
@@ -468,7 +468,7 @@ def check_chisqr_changed(idval):
     Assumes that change_example has been called
     """
 
-    rplot = ui.get_chisqr_plot(id=idval, recalc=False)
+    rplot = ui.get_chisqr_plot(id=idval, recalc=False, copy=False)
     assert rplot.xlabel == 'x'
     assert rplot.ylabel == '$\\chi^2$'
     assert rplot.title == '$\\chi^2$ for example'
@@ -729,7 +729,7 @@ def test_prefs_change_session_objects(getprefs, getplot, plotfunc, clean_ui):
     # This used to access the plot object directly, but is now
     # using an accessor function.
     #
-    session = getplot(recalc=False)
+    session = getplot(recalc=False, copy=False)
 
     # All but the last assert are just to check things are behaving
     # as expected (and stuck into one routine rather than have a
@@ -766,7 +766,7 @@ def test_prefs_change_session_objects_fit(clean_ui):
     about what we expect/want to happen.
     """
 
-    plotobj = ui.get_fit_plot(recalc=False)
+    plotobj = ui.get_fit_plot(recalc=False, copy=False)
     assert plotobj.dataplot is None
     assert plotobj.modelplot is None
 
@@ -787,8 +787,9 @@ def test_prefs_change_session_objects_fit(clean_ui):
     # We have already checked this in previous tests, but
     # just in case
     #
-    assert ui.get_data_plot(id=12, recalc=False).plot_prefs['xlog']
-    assert ui.get_model_plot(id=12, recalc=False).plot_prefs['ylog']
+    kwargs = {"id": 12, "recalc": False, "copy": False}
+    assert ui.get_data_plot(**kwargs).plot_prefs['xlog']
+    assert ui.get_model_plot(**kwargs).plot_prefs['ylog']
 
     # Now check that the fit plot has picked up these changes;
     # the simplest way is to check that the data/model plots
@@ -798,8 +799,8 @@ def test_prefs_change_session_objects_fit(clean_ui):
     # which is less restrictive, but for now check the
     # equality
     #
-    assert plotobj.dataplot is ui.get_data_plot(id=12, recalc=False)
-    assert plotobj.modelplot is ui.get_model_plot(id=12, recalc=False)
+    assert plotobj.dataplot is ui.get_data_plot(**kwargs)
+    assert plotobj.modelplot is ui.get_model_plot(**kwargs)
 
 
 @pytest.mark.parametrize("session", [BaseSession, AstroSession])
@@ -1056,7 +1057,7 @@ def test_plot_resid_ignores_ylog(getplot, plotfunc, clean_ui):
     ylog (since the data should be positive in this case).
     """
 
-    prefs = getplot(recalc=False).plot_prefs
+    prefs = getplot(recalc=False, copy=False).plot_prefs
 
     setup_example(None)
 
@@ -1078,8 +1079,8 @@ def test_plot_resid_ignores_ylog(getplot, plotfunc, clean_ui):
 def test_plot_fit_resid_ignores_ylog(getplot, plotfunc, clean_ui):
     """Do the plot_resid-family of routines ignore the ylog setting?"""
 
-    rprefs = getplot(recalc=False).plot_prefs
-    dprefs = ui.get_data_plot(recalc=False).plot_prefs
+    rprefs = getplot(recalc=False, copy=False).plot_prefs
+    dprefs = ui.get_data_plot(recalc=False, copy=False).plot_prefs
 
     setup_example(None)
 
@@ -1395,6 +1396,35 @@ def test_get_xxx_contour_prefs_pylab(ctype, session, requires_pylab):
     assert p == {'xlog': False, 'ylog': False,
                  'alpha': None, 'linewidths': None, 'colors': None,
                  'label': None, 'levels': None, 'linestyles': 'solid'}
+
+
+@pytest.mark.parametrize("ctype", ["data", "model"])
+def test_get_xxx_contour_prefs_behavior(ctype, clean_ui):
+    """What happens with multiple id values.
+
+    This is a regression test.
+    """
+
+    preffunc = getattr(ui, f"get_{ctype}_contour_prefs")
+    getfunc = getattr(ui, f"get_{ctype}_contour")
+
+    got = preffunc()
+    assert got["alpha"] is None
+
+    # The default for copy is True.
+    copied = getfunc(recalc=False)
+
+    kwargs = {"recalc": False, "copy": False}
+    assert getfunc(**kwargs).contour_prefs["alpha"] is None
+
+    got["alpha"] = 0.5
+
+    assert getfunc(**kwargs).contour_prefs["alpha"] == pytest.approx(0.5)
+    assert getfunc(2, **kwargs).contour_prefs["alpha"] == pytest.approx(0.5)
+    assert getfunc("foo", **kwargs).contour_prefs["alpha"] == pytest.approx(0.5)
+
+    # The copied preferences is still None
+    assert copied.contour_prefs["alpha"] is None
 
 
 @pytest.mark.parametrize("session", [BaseSession, AstroSession])
@@ -1757,7 +1787,7 @@ def test_show_cdf_plot_empty(session):
 
 @pytest.mark.parametrize("session", [BaseSession, AstroSession])
 @pytest.mark.parametrize("use_numpy", [False, True])
-def test_show_cdf_plot(session, use_numpy, old_numpy_printing):
+def test_show_cdf_plot(session, use_numpy):
     """This was to show issue #912 that has now been fixed.
 
     The display of the numeric values can depend on the
@@ -1780,7 +1810,7 @@ def test_show_cdf_plot(session, use_numpy, old_numpy_printing):
 
     assert toks[0] == 'points = [20,15,25,10]'
     assert toks[1] == 'x      = [10,15,20,25]'
-    assert toks[2] == 'y      = [ 0.25, 0.5 , 0.75, 1.  ]'
+    assert toks[2] == 'y      = [0.25,0.5 ,0.75,1.  ]'
     assert toks[3] == 'median = 17.5'
     assert toks[4].startswith('lower  = 12.37')
     assert toks[5].startswith('upper  = 22.62')
@@ -1952,12 +1982,8 @@ def test_show_pdf_plot_empty(session):
 
 
 @pytest.mark.parametrize("session", [BaseSession, AstroSession])
-def test_show_pdf_plot(session, old_numpy_printing):
-    """This is important as it also checks normed=False
-
-    The display of the numeric values can depend on the
-    NumPy version, so force the legacy output.
-    """
+def test_show_pdf_plot(session):
+    """This is important as it also checks normed=False."""
 
     s = session()
 
@@ -1971,8 +1997,8 @@ def test_show_pdf_plot(session, old_numpy_printing):
     assert len(toks) == 8
 
     assert toks[0] == 'points = [20,15,25,10]'
-    assert toks[1] == 'xlo    = [ 10., 15., 20.]'
-    assert toks[2] == 'xhi    = [ 15., 20., 25.]'
+    assert toks[1] == 'xlo    = [10.,15.,20.]'
+    assert toks[2] == 'xhi    = [15.,20.,25.]'
     assert toks[3] == 'y      = [1,1,2]'
     assert toks[4] == 'xlabel = x'
     assert toks[5] == 'ylabel = probability density'
@@ -3526,3 +3552,141 @@ def test_plot_overplot_smaller(session, requires_pylab):
     assert fig.axes[0].lines[1].get_alpha() == 0.5
 
     plt.close()
+
+
+@pytest.mark.parametrize("call", [False, True])
+@pytest.mark.parametrize("session", [pytest.param(BaseSession, marks=pytest.mark.session), AstroSession])
+def test_plot_fit_resid_kwargs_mpl(call, session, requires_pylab):
+    """Can we have per-plot kwargs? matplotlib
+
+    Check both plot_fit_resid() and plot("fit", "resid").
+    """
+
+    from matplotlib import pyplot as plt
+
+    s = session()
+    s._add_model_types(basic)
+
+    s.load_arrays(1, [1, 10, 50], [2, 3, 4])
+
+    c1 = s.create_model_component("const1d", "c1")
+    c1.c0 = 3
+    s.set_source(c1)
+
+    kwargs = {"color": ["orange", "green"],
+              "alpha": 0.5,
+              "linestyle": ["dashed", "dotted"]
+              }
+
+    if call:
+        s.plot_fit_resid(**kwargs)
+    else:
+        s.plot("fit", "resid", **kwargs)
+
+    fig = plt.gcf()
+    assert len(fig.axes) == 2
+
+    # fit plot
+    axes = fig.axes[0]
+    assert len(axes.lines) == 2
+
+    assert axes.lines[0].get_color() == "orange"
+    assert axes.lines[1].get_color() == "orange"
+
+    assert axes.lines[0].get_alpha() == 0.5
+    assert axes.lines[1].get_alpha() == 0.5
+
+    assert axes.lines[0].get_linestyle() == "--"
+    assert axes.lines[1].get_linestyle() == "--"
+
+    # residual plot; there's two lines, the data and then the y axis
+    # line. The y-axis should not be changed by the kwargs: is
+    # checking the actual values returned worth it, as it could depend
+    # on the mpl version in use? For now we check the values.
+    #
+    axes = fig.axes[1]
+    assert len(axes.lines) == 2
+
+    assert axes.lines[0].get_color() == "green"
+    assert axes.lines[1].get_color() == "k"
+
+    assert axes.lines[0].get_alpha() == 0.5
+    assert axes.lines[1].get_alpha() is None
+
+    assert axes.lines[0].get_linestyle() == ":"
+    assert axes.lines[1].get_linestyle() == "-"
+
+    assert axes.lines[0].get_ydata() == pytest.approx([-1, 0, 1])
+    assert axes.lines[1].get_ydata() == pytest.approx([0, 0])
+
+
+@pytest.mark.parametrize("call", [False, True])
+@pytest.mark.parametrize("session", [pytest.param(BaseSession, marks=pytest.mark.session), AstroSession])
+def test_can_handle_per_plot_kwargs(call, session):
+    """Check we can run these commands.
+
+    Since we want this to run whatever the plot backend is, this just
+    checks that the commands work, not what the result is. It is also
+    very limited on what plots are created. Rely on multiple CI runs
+    to check out the different backends (rather than rely on
+    all_plot_backends).
+
+    """
+
+    s = session()
+    s._add_model_types(basic)
+
+    # Pick a 1D integrated dataset just for fun.
+    s.load_arrays(1, [1, 5, 9], [4, 9, 12], [2, 4, 8], Data1DInt)
+    s.set_source(s.create_model_component("const1d", "bob"))
+
+    # Mix up scalar and sequences in the kwargs.
+    # The color values are limited to support the IndepOnlyBackend.
+    #
+    kwargs = {"color": ["k", "g"],
+              "alpha": 0.5,
+              "label": ["fit", "residuals"]}
+
+    if call:
+        s.plot_fit_resid(**kwargs)
+    else:
+        s.plot("fit", "resid", **kwargs)
+
+
+@pytest.mark.parametrize("call", [False, True])
+@pytest.mark.parametrize("key,vals",
+                         [("color", ["r"]),
+                          ("color", ["r", "g", "b"]),
+                          ("alpha", [0.5]),
+                          ("alpha", [0.5, 0.2, 1.0])
+                         ])
+@pytest.mark.parametrize("session", [BaseSession, AstroSession])
+def test_per_plot_kwargs_incorrect_size(call, key, vals, session):
+    """Check this errors out.
+
+    Since this checks the error handling, and so should run quickly,
+    do not label the BaseSession case with the session marker.  Rely
+    on multiple CI runs to check out the different backends (rather
+    than rely on all_plot_backends).
+
+    Check the handling of string and non-string arguments.
+
+    """
+
+    s = session()
+    s._add_model_types(basic)
+
+    # Pick a 1D integrated dataset just for fun.
+    s.load_arrays(1, [1, 5, 9], [4, 9, 12], [2, 4, 8], Data1DInt)
+    s.set_source(s.create_model_component("const1d", "bob"))
+
+    kwargs = {"alpha": 0.5}
+    kwargs[key] = vals
+    n = len(vals)
+
+    with pytest.raises(ValueError,
+                       match=f"keyword '{key}': expected 2 elements but found {n}$"):
+        if call:
+            s.plot_fit_resid(**kwargs)
+        else:
+            s.plot("fit", "resid", **kwargs)

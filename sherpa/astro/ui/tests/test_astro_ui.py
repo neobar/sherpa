@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2012, 2015 - 2024
+#  Copyright (C) 2012, 2015-2025
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -22,6 +22,7 @@ from collections import namedtuple
 import os
 import re
 import logging
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 from numpy.testing import assert_allclose
@@ -170,8 +171,7 @@ def test_dataspace1d_datapha(clean_astro_ui):
 
     assert ui.list_data_ids() == []
 
-    # Note the grid is ignored, other than the number of bins
-    ui.dataspace1d(20, 30, step=2.5, id='x', dstype=ui.DataPHA)
+    ui.dataspace1d(1, 5, id='x', dstype=ui.DataPHA)
 
     assert ui.list_data_ids() == ['x']
     assert ui.get_data('x').name == 'dataspace1d'
@@ -199,7 +199,7 @@ def test_dataspace1d_datapha_bkg_nopha(clean_astro_ui):
     """We need a PHA to create a background dataset"""
 
     with pytest.raises(IdentifierErr) as exc:
-        ui.dataspace1d(20, 30, step=2.5, id='x', bkg_id=2, dstype=ui.DataPHA)
+        ui.dataspace1d(1, 5, id='x', bkg_id=2, dstype=ui.DataPHA)
 
     assert str(exc.value) == 'data set x has not been set'
 
@@ -212,13 +212,12 @@ def test_dataspace1d_datapha_bkg(clean_astro_ui):
 
     # We don't use the grid range or step size since numbins has been
     # given.
-    ui.dataspace1d(20, 30, step=2.5, numbins=10, id='x', dstype=ui.DataPHA)
+    ui.dataspace1d(1, 10, numbins=10, id='x', dstype=ui.DataPHA)
 
     assert ui.list_data_ids() == ['x']
     assert ui.list_bkg_ids('x') == []
 
-    ui.dataspace1d(20, 30, step=2.5, numbins=10, id='x', bkg_id=2,
-                   dstype=ui.DataPHA)
+    ui.dataspace1d(1, 10, step=1, id='x', bkg_id=2, dstype=ui.DataPHA)
 
     assert ui.list_data_ids() == ['x']
     assert ui.list_bkg_ids('x') == [2]
@@ -345,6 +344,39 @@ def test_ui_table_model_fits_table(setup_files):
 @requires_data
 def test_ui_table_model_fits_image(setup_files):
     ui.load_table_model('tbl', setup_files.img)
+
+
+@pytest.mark.parametrize("comment", ['#', '!'])
+@pytest.mark.parametrize("ncols", [1, 2])
+def test_ui_table_model_1d_testfile(clean_astro_ui, comment, ncols):
+    """Test table model with simple 1D ASCII files
+
+    This should work for any IO backend, because it falls through
+    to the sherpa.io ASCII reader if necessary.
+
+    Regression test for https://github.com/sherpa/sherpa/issues/1648
+    """
+    with NamedTemporaryFile(suffix='.dat', mode='w+') as f:
+        f.write(f'{comment}\n1\n2\n3\n')
+        f.seek(0)
+        ui.load_table_model('tbl', f.name, comment=comment, ncols=ncols)
+        assert tbl.get_y() == pytest.approx([1, 2, 3])
+        assert not hasattr(tbl, 'get_x')
+
+
+def test_ui_table_model_1d_testfile_fails(clean_astro_ui):
+    """Test table model with simple 1D ASCII files
+
+    Here the comment character is ! in the file, while the default #
+    is used for the read, so no data lines are found.
+
+    Regression test for https://github.com/sherpa/sherpa/issues/1648
+    """
+    with NamedTemporaryFile(suffix='.dat', mode='w+') as f:
+        f.write(f'!\n1\n2\n3\n')
+        f.seek(0)
+        with pytest.raises(IOErr, match="No column data found in "):
+            ui.load_table_model('tbl', f.name)
 
 
 # Test user model
@@ -831,6 +863,8 @@ def test_group_snr_oddity(make_data_path, clean_astro_ui):
 
     This is a regression test (checking the behavior).
 
+    Resolved in CIAO fix SL-316: dmgroup - issue with SNF option (CIAO 4.19b1)
+
     """
 
     with SherpaVerbosity("ERROR"):
@@ -845,10 +879,7 @@ def test_group_snr_oddity(make_data_path, clean_astro_ui):
 
     ui.group_snr(3, tabStops=~ui.get_data().get_mask())
 
-    # Why has the filter changed? One channel mask has been reset
-    # from False to True.
-    #
-    assert ui.get_data().get_filter(format="%.3f") == "0.482:6.001"
+    assert ui.get_data().get_filter(format="%.3f") == "0.496:6.001"
 
 
 # bug #12578
@@ -1962,7 +1993,8 @@ def check_pha_offset(specresp, matrix, energ_lo, energ_hi,
     ui.notice(0.5, 0.8)
 
     data = ui.get_data()
-    assert data.mask == pytest.approx([False] * 3 + [True] * 3 + [False] * 3)
+    expected = np.asarray([False] * 3 + [True] * 3 + [False] * 3)
+    assert data.mask == pytest.approx(expected)
 
     assert ui.get_filter(format="%.2f", delim="-") == "0.45-0.85"
 

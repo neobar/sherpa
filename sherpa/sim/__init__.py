@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2011, 2015, 2016, 2018 - 2021, 2023, 2024
+#  Copyright (C) 2011, 2015-2016, 2018-2021, 2023-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -110,19 +110,19 @@ parameter chain.
 References
 ----------
 
-.. [1] http://hea-www.harvard.edu/AstroStat/pyBLoCXS/
+.. [1] https://hea-www.harvard.edu/AstroStat/pyBLoCXS/
 
 .. [2] "Statistics, Handle with Care: Detecting Multiple Model Components
        with the Likelihood Ratio Test", Protassov et al., 2002, ApJ, 571, 545
-       http://adsabs.harvard.edu/abs/2002ApJ...571..545P
+       https://adsabs.harvard.edu/abs/2002ApJ...571..545P
 
 .. [3] "Accounting for Calibration Uncertainties in X-ray Analysis:
        Effective Areas in Spectral Fitting", Lee et al., 2011, ApJ, 731, 126
-       http://adsabs.harvard.edu/abs/2011ApJ...731..126L
+       https://adsabs.harvard.edu/abs/2011ApJ...731..126L
 
 .. [4] "Analysis of Energy Spectra with Low Photon Counts via Bayesian
        Posterior Simulation", van Dyk et al. 2001, ApJ, 548, 224
-       http://adsabs.harvard.edu/abs/2001ApJ...548..224V
+       https://adsabs.harvard.edu/abs/2001ApJ...548..224V
 
 .. [5] Chapter 11 of Gelman, Carlin, Stern, and Rubin
        (Bayesian Data Analysis, 2nd Edition, 2004, Chapman & Hall/CRC).
@@ -191,12 +191,12 @@ parameter::
     >>> pval, plo, phi = get_error_estimates(par1[nburn:])
 
 """
-
+from datetime import datetime
 import logging
-from typing import Optional
 
 import numpy as np
 
+import sherpa
 from sherpa.data import Data1D, Data1DAsymmetricErrs
 from sherpa.fit import Fit
 from sherpa.optmethods import LevMar, OptMethod
@@ -211,14 +211,11 @@ from sherpa.sim.sample import *
 from sherpa.sim.mh import *
 
 from sherpa.stats import Cash, CStat, WStat, LeastSq, Stat
-from sherpa.utils import NoNewAttributesAfterInit, get_keyword_defaults, \
-    sao_fcmp
+from sherpa.utils import NoNewAttributesAfterInit, get_keyword_defaults
 from sherpa.utils.logging import SherpaVerbosity
 from sherpa.utils import random
 
 info = logging.getLogger("sherpa").info
-
-_tol = np.finfo(float).eps
 
 string_types = (str, )
 
@@ -670,6 +667,10 @@ class MCMC(NoNewAttributesAfterInit):
            values.
         niter : int, optional
            The number of draws to use. The default is ``1000``.
+        cache : bool, optional
+            If this is set to `False`, model caching is disabled during the
+            computation. The default (`True`) does not change the caching state
+            of the model, which means that for most models caching is enabled.
         rng : numpy.random.Generator, numpy.random.RandomState, or None, optional
            Determines how random numbers are created. If set to None then
            the routines from `numpy.random` are used, and so can be
@@ -721,10 +722,12 @@ class MCMC(NoNewAttributesAfterInit):
 
         def calc_stat(proposed_params):
 
-            # automatic rejection outside hard limits
-            mins = sao_fcmp(proposed_params, thawedparmins, _tol)
-            maxes = sao_fcmp(thawedparmaxes, proposed_params, _tol)
-            if -1 in mins or -1 in maxes:
+            # This used to use sao_fcmp to compare these limits with
+            # a tolerance of np.finfo(float).eps, but it has since
+            # been changed to the easier check thanks to a request
+            # from the Chandra Source Catalog team.
+            if np.any(proposed_params < thawedparmins) or \
+               np.any(proposed_params > thawedparmaxes):
                 raise LimitError('Sherpa parameter hard limit exception')
 
             with SherpaVerbosity(logging.CRITICAL):
@@ -838,8 +841,8 @@ class ReSampleData(NoNewAttributesAfterInit):
 
     def __call__(self, niter=1000, seed=None, rng=None,
                  *,
-                 stat: Optional[Stat] = None,
-                 method: Optional[OptMethod] = None
+                 stat: Stat | None = None,
+                 method: OptMethod | None = None
                  ) -> dict[str, np.ndarray]:
         return self.call(niter, seed=seed, rng=rng, stat=stat,
                          method=method)
@@ -850,8 +853,8 @@ class ReSampleData(NoNewAttributesAfterInit):
              # interface and the interface is complicated enough it
              # is worth marking them keyword only.
              #
-             stat: Optional[Stat] = None,
-             method: Optional[OptMethod] = None
+             stat: Stat | None = None,
+             method: OptMethod | None = None
              ) -> dict[str, np.ndarray]:
         """Resample the data and fit the model to each iteration.
 
@@ -1004,3 +1007,73 @@ class ReSampleData(NoNewAttributesAfterInit):
             result[name] = pars[name]
 
         return result
+
+
+# The return value is xarray.core.datatree.DataTree, but this is not imported on the module
+# level, so we can't use it in the type hint.
+def mcmc_to_arviz(mcmc : MCMC, fit: Fit, list_of_draws : list[tuple],
+                  ):
+    """Convert the MCMC results to an ArviZ InferenceData object.
+
+    ArviZ is a Python package for exploratory analysis of Bayesian models and
+    provides a range of tools for visualizing and analyzing MCMC results.
+
+    This function requires the `ArviZ <https://python.arviz.org>`_ package to be installed.
+
+    .. versionadded:: 4.17.1
+
+    Parameters
+    ----------
+    mcmc : MCMC
+        The MCMC object used to run the chain.
+    fit : Fit
+        The Fit object used to fit the data.
+    list_of_draws : list of tuples
+        A list of tuples, each containing three elements as returned from
+        `MCMC.get_draws`: the statistic, the acceptance rate, and the
+        parameter array. Each tuple corresponds to a single chain run for the
+        same model and MCMC object.
+
+    Returns
+    -------
+    inference_data: xarray.core.datatree.DataTree
+        A DataTree containing the posterior and log likelihood data.
+    """
+
+    pnames = [p.fullname for p in fit.model.get_thawed_pars()]
+
+    for i, draw in enumerate(list_of_draws):
+        if len(draw) != 3:
+            raise ValueError("For each chain in the list_of_draws, there must be three elements: " +
+                             "the statistic, the acceptance rate, and the parameter array.")
+        if draw[2].shape[0] != len(pnames):
+            raise ValueError(f"Chain {i} contains {draw[2].shape[0]} dimensions, but the model has {len(pnames)} thawed parameters.")
+        if len(draw[0]) != draw[2].shape[1]:
+            raise ValueError(f"Chain {i} contains {draw[0].shape[0]} steps for the static, but parameter array has {draw[2].shape[1]} steps.")
+        if len(list_of_draws[0][0]) != len(draw[0]):
+            raise ValueError("All chains must have the same number of steps. " +
+                f"Chain {i} contains {draw[0].shape[0]} steps, but the first chain has {len(list_of_draws[0][0])} steps.")
+
+    from arviz import from_dict
+
+    datadict = {}
+    for i, p in enumerate(pnames):
+        datadict[p] = np.stack([draw[2][i, :] for draw in list_of_draws])
+    attrs = {'name': fit.model.name,
+                'created_at': datetime.now().isoformat(),
+                'creation_library': 'sherpa',
+                'creation_library_version': sherpa.__version__,
+                'creation_library_language': 'python',
+                'inference_library': 'sherpa',
+                'inference_library_version': sherpa.__version__,
+                'sampler_name': mcmc.get_sampler_name(),
+                'sampler_opt': mcmc.get_sampler(),
+                'stat_name': fit.stat.name,
+                }
+
+    data = {"posterior": datadict,
+            "log_likelihood": {'obs': np.stack([draw[0] for draw in list_of_draws])}}
+
+    return from_dict(data=data,
+                    name=fit.model.name,
+                    attrs={'/': attrs, 'posterior': attrs, 'log_likelihood': attrs})

@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2010, 2016, 2018 - 2024
+#  Copyright (C) 2010, 2016, 2018-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -18,20 +18,26 @@
 #  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 #
 
+from abc import ABCMeta
+from collections.abc import Callable, Sequence
 import logging
+from warnings import warn
 
 import numpy
 
-from sherpa.utils import bool_cast, interpolate, linear_interp, \
-    sao_fcmp
+from sherpa.utils import bool_cast, integrate_tabulated_function, interpolate, linear_interp, \
+    integrate, sao_fcmp
 from sherpa.utils.err import ModelErr
 from sherpa.utils.guess import get_position, guess_amplitude, \
     guess_amplitude_at_ref, guess_amplitude2d, guess_bounds, \
     guess_fwhm, guess_position, guess_reference, param_apply_limits
 
 from .parameter import Parameter, tinyval
-from .model import ArithmeticModel, modelCacher1d, CompositeModel, \
-    ArithmeticFunctionModel, RegriddableModel2D, RegriddableModel1D
+from .model import (ArithmeticModel,
+                    modelCacher1d, modelCacher,
+                    CompositeModel, ArithmeticFunctionModel,
+                    RegriddableModel2D, RegriddableModel1D,
+)
 from . import _modelfcts  # type: ignore
 
 warning = logging.getLogger(__name__).warning
@@ -43,6 +49,7 @@ __all__ = ('Box1D', 'Const1D', 'Cos', 'Delta1D', 'Erf', 'Erfc', 'Exp', 'Exp10',
            'StepLo1D', 'Tan',
            'Box2D', 'Const2D', 'Delta2D', 'Gauss2D', 'SigmaGauss2D',
            'NormGauss2D', 'Polynom2D', 'Scale2D', 'UserModel', 'TableModel',
+           'FixedTableModel', 'InterpolatedTableModel1D',
            'Integrate1D')
 
 DBL_EPSILON = numpy.finfo(float).eps
@@ -150,6 +157,7 @@ class Box1D(RegriddableModel1D):
         self.xhi = Parameter(name, 'xhi', 1)
         self.ampl = Parameter(name, 'ampl', 1)
         ArithmeticModel.__init__(self, name, (self.xlow, self.xhi, self.ampl))
+        self.cache = 0
 
     def guess(self, dep, *args, **kwargs):
         lo, hi = guess_bounds(args[0])
@@ -165,9 +173,11 @@ class Box1D(RegriddableModel1D):
 
 
 class Const(ArithmeticModel):
+
     def __init__(self, name='const'):
         self.c0 = Parameter(name, 'c0', 1)
         ArithmeticModel.__init__(self, name, (self.c0,))
+        self.cache = 0
 
     def guess(self, dep, *args, **kwargs):
         min = dep.min()
@@ -220,16 +230,16 @@ class Const1D(RegriddableModel1D, Const):
 
 
 class Cos(RegriddableModel1D):
-    """One-dimensional cosine function.
+    r"""One-dimensional cosine function.
 
     Attributes
     ----------
     period
-        The period of the cosine, in units of the independent axis.
+        The period :math:`P` of the cosine, in units of the independent axis.
     offset
         The offset (related to the phase) of the cosine.
     ampl
-        The amplitude of the cosine.
+        The amplitude :math:`A` of the cosine.
 
     See Also
     --------
@@ -237,9 +247,11 @@ class Cos(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * cos (2 * pi * (x - offset) / period)
+    .. math::
+
+        f(x) = A * \cos (\frac{2\pi * (x - offset)}{P})
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -299,6 +311,7 @@ class Delta1D(RegriddableModel1D):
         self.pos = Parameter(name, 'pos', 0)
         self.ampl = Parameter(name, 'ampl', 1)
         ArithmeticModel.__init__(self, name, (self.pos, self.ampl))
+        self.cache = 0
 
     def get_center(self):
         return (self.pos.val,)
@@ -319,14 +332,14 @@ class Delta1D(RegriddableModel1D):
 
 
 class Erf(RegriddableModel1D):
-    """One-dimensional error function.
+    r"""One-dimensional error function.
 
     The function is described at [1]_.
 
     Attributes
     ----------
     ampl
-        The amplitude of the model.
+        The amplitude :math:`A` of the model.
     offset
         The offset of the model.
     sigma
@@ -338,11 +351,13 @@ class Erf(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * erf((x - offset) / sigma)
+    .. math::
 
-        erf(y) = (2 / sqrt(pi)) Int_0^y exp(-t^2) dt
+        f(x) = A * erf(\frac{x - offset}{\sigma})
+
+        erf(y) = \frac{2}{\sqrt{\pi}} \int_0^y e^{-t^2} dt
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -350,7 +365,7 @@ class Erf(RegriddableModel1D):
     References
     ----------
 
-    .. [1] http://mathworld.wolfram.com/Erf.html
+    .. [1] https://mathworld.wolfram.com/Erf.html
 
     """
 
@@ -372,14 +387,14 @@ class Erf(RegriddableModel1D):
 
 
 class Erfc(RegriddableModel1D):
-    """One-dimensional complementary error function.
+    r"""One-dimensional complementary error function.
 
     The function is described at [1]_.
 
     Attributes
     ----------
     ampl
-        The amplitude of the model.
+        The amplitude :math:`A` of the model.
     offset
         The offset of the model.
     sigma
@@ -391,11 +406,13 @@ class Erfc(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * erfc((x - offset) / sigma)
+    .. math::
 
-        erfc(y) = (2 / sqrt(pi)) Int_y^infinity exp(-t^2) dt
+        f(x) = A * erfc(\frac{x - offset}{\sigma})
+
+        erfc(y) = \frac{2}{\sqrt{\pi}} \int_y^\infty e^{-t^2} dt
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -403,7 +420,7 @@ class Erfc(RegriddableModel1D):
     References
     ----------
 
-    .. [1] http://mathworld.wolfram.com/Erfc.html
+    .. [1] https://mathworld.wolfram.com/Erfc.html
 
     """
 
@@ -425,7 +442,7 @@ class Erfc(RegriddableModel1D):
 
 
 class Exp(RegriddableModel1D):
-    """One-dimensional exponential function.
+    r"""One-dimensional exponential function.
 
     Attributes
     ----------
@@ -434,7 +451,7 @@ class Exp(RegriddableModel1D):
     coeff
         The scaling factor.
     ampl
-        The amplitude of the model.
+        The amplitude :math:`A` of the model.
 
     See Also
     --------
@@ -442,9 +459,11 @@ class Exp(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * exp(coeff * (x - offset))
+    .. math::
+
+        f(x) = A * e^{coeff * (x - offset)}
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -464,7 +483,7 @@ class Exp(RegriddableModel1D):
 
 
 class Exp10(RegriddableModel1D):
-    """One-dimensional exponential function, base 10.
+    r"""One-dimensional exponential function, base 10.
 
     Attributes
     ----------
@@ -473,7 +492,7 @@ class Exp10(RegriddableModel1D):
     coeff
         The scaling factor.
     ampl
-        The amplitude of the model.
+        The amplitude :math:`A` of the model.
 
     See Also
     --------
@@ -481,9 +500,11 @@ class Exp10(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * 10^(coeff * (x - offset))
+    .. math::
+
+        f(x) = A * 10^{coeff * (x - offset)}
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -503,17 +524,17 @@ class Exp10(RegriddableModel1D):
 
 
 class Gauss1D(RegriddableModel1D):
-    """One-dimensional gaussian function.
+    r"""One-dimensional gaussian function.
 
     Attributes
     ----------
     fwhm
         The Full-Width Half Maximum of the gaussian. It is related to
-        the sigma value by: FWHM = sqrt(8 * log(2)) * sigma.
+        the sigma value by: :math:`FWHM = \sqrt{8 \log 2} * \sigma`.
     pos
         The center of the gaussian.
     ampl
-        The amplitude refers to the maximum peak of the model.
+        The amplitude :math:`A` of the model. It refers to the maximum peak of the model.
 
     See Also
     --------
@@ -521,9 +542,11 @@ class Gauss1D(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * exp(-4 * log(2) * (x - pos)^2 / fwhm^2)
+    .. math::
+
+        f(x) = A * e^{-4 * \log 2 * \frac{(x - pos)^2}{fwhm^2}}
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -592,7 +615,7 @@ class Gauss1D(RegriddableModel1D):
 
 
 class Log(RegriddableModel1D):
-    """One-dimensional natural logarithm function.
+    r"""One-dimensional natural logarithm function.
 
     Attributes
     ----------
@@ -601,7 +624,7 @@ class Log(RegriddableModel1D):
     coeff
         The scaling factor.
     ampl
-        The amplitude of the model.
+        The amplitude :math:`A` of the model.
 
     See Also
     --------
@@ -609,9 +632,11 @@ class Log(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * log (coeff * (x - offset))
+    .. math::
+
+        f(x) = A * \log (coeff * (x - offset))
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -631,7 +656,7 @@ class Log(RegriddableModel1D):
 
 
 class Log10(RegriddableModel1D):
-    """One-dimensional logarithm function, base 10.
+    r"""One-dimensional logarithm function, base 10.
 
     Attributes
     ----------
@@ -640,7 +665,7 @@ class Log10(RegriddableModel1D):
     coeff
         The scaling factor.
     ampl
-        The amplitude of the model.
+        The amplitude :math:`A` of the model.
 
     See Also
     --------
@@ -648,9 +673,11 @@ class Log10(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * log_10 (coeff * (x - offset))
+    .. math::
+
+        f(x) = A * \log_{10} (coeff * (x - offset))
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -670,7 +697,7 @@ class Log10(RegriddableModel1D):
 
 
 class LogParabola(RegriddableModel1D):
-    """One-dimensional log-parabolic function.
+    r"""One-dimensional log-parabolic function.
 
     Attributes
     ----------
@@ -681,7 +708,7 @@ class LogParabola(RegriddableModel1D):
     c2
         The curvature of the parabola (beta).
     ampl
-        The amplitude of the model.
+        The amplitude :math:`A` of the model.
 
     See Also
     --------
@@ -689,11 +716,13 @@ class LogParabola(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * (x / ref) ^ (-c1 - c2 * log_10 (x / ref))
+    .. math::
 
-    The grid version is evaluated by numerically intgerating the
+        f(x) = A * (x / ref)^{-c1 - c2 * \log_{10} (x / ref)}
+
+    The grid version is evaluated by numerically integrating the
     function over each bin using a non-adaptive Gauss-Kronrod scheme
     suited for smooth functions [1]_, falling over to a simple
     trapezoid scheme if this fails.
@@ -723,17 +752,17 @@ _gfactor = numpy.sqrt(numpy.pi / (4 * numpy.log(2)))
 
 
 class NormGauss1D(RegriddableModel1D):
-    """One-dimensional normalised gaussian function.
+    r"""One-dimensional normalised gaussian function.
 
     Attributes
     ----------
     fwhm
         The Full-Width Half Maximum of the gaussian. It is related to
-        the sigma value by: FWHM = sqrt(8 * log(2)) * sigma.
+        the sigma value by: :math:`FWHM = \sqrt{8 \log 2} * \sigma`.
     pos
         The center of the gaussian.
     ampl
-        The amplitude refers to the integral of the model over the
+        The amplitude :math:`A` of the model. It refers to the integral of the model over the
         range -infinity to infinity.
 
 
@@ -743,11 +772,12 @@ class NormGauss1D(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * exp(-4 * log(2) * (x - pos)^2 / fwhm^2)
-               ----------------------------------------------
-                       sqrt(pi / (4 * log(2))) * fwhm
+    .. math::
+
+        f(x) = \frac{A * e^{-4 * \log 2 * \frac{(x - pos)^2}{fwhm^2}}}{\sqrt{\pi / (4 * \log 2)} * fwhm}
+
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -786,7 +816,7 @@ class NormGauss1D(RegriddableModel1D):
 
 
 class Poisson(RegriddableModel1D):
-    """One-dimensional Poisson function.
+    r"""One-dimensional Poisson function.
 
     A model expressing the ratio of two Poisson distributions of mean
     mu, one for which the random variable is x, and the other for
@@ -795,15 +825,17 @@ class Poisson(RegriddableModel1D):
     Attributes
     ----------
     mean
-        The mean of the first distribution.
+        The mean :math:`\mu` of the first distribution.
     ampl
-        The amplitude of the model.
+        The amplitude :math:`A` of the model.
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * mean! exp((x - mean) * log(mean)) / x!
+    .. math::
+
+        f(x) = A \frac{\mu!}{x!} e^{(x - \mu) * log(\mu)}
 
     The grid version is evaluated by numerically intgerating the
     function over each bin using a non-adaptive Gauss-Kronrod scheme
@@ -835,7 +867,7 @@ class Poisson(RegriddableModel1D):
 
 
 class Polynom1D(RegriddableModel1D):
-    """One-dimensional polynomial function of order 8.
+    r"""One-dimensional polynomial function of order 8.
 
     The maximum order of the polynomial is 8. The default setting has
     all parameters frozen except for ``c0``, which means that the
@@ -872,9 +904,11 @@ class Polynom1D(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = sum_(i=0)^(i=8) c_i * (x - offset)^i
+    .. math::
+
+        f(x) = \sum_{i=0}^{8} c_i * (x - offset)^i
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -951,7 +985,7 @@ class Polynom1D(RegriddableModel1D):
 
 
 class PowLaw1D(RegriddableModel1D):
-    """One-dimensional power-law function.
+    r"""One-dimensional power-law function.
 
     It is assumed that the independent axis is positive at all points.
 
@@ -964,7 +998,7 @@ class PowLaw1D(RegriddableModel1D):
         ``alwaysfrozen`` attribute of the reference point is set so
         that it can not be varied during a fit.
     ampl
-        The amplitude of the model.
+        The amplitude :math:`A` of the model.
 
     See Also
     --------
@@ -972,9 +1006,11 @@ class PowLaw1D(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * (x / ref)^(-gamma)
+    .. math::
+
+        f(x) = A * (x / ref)^{-\gamma}
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -1025,13 +1061,13 @@ class Scale1D(Const1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl
+        f(x) = c_0
 
-    and for an integrated grid it is::
+    and for an integrated grid it is:
 
-        f(xlo,xhi) = ampl * (xhi - xlo)
+        f(xlo,xhi) = c_0 * (xhi - xlo)
 
     This later case will only be used if the ``integrate``
     attribute is set to ``True``.
@@ -1040,19 +1076,20 @@ class Scale1D(Const1D):
     def __init__(self, name='scale1d'):
         Const1D.__init__(self, name)
         self.integrate = False
+        self.cache = 0
 
 
 class Sin(RegriddableModel1D):
-    """One-dimensional sine function.
+    r"""One-dimensional sine function.
 
     Attributes
     ----------
     period
-        The period of the sine, in units of the independent axis.
+        The period :math:`P` of the sine, in units of the independent axis.
     offset
         The offset (related to the phase) of the sine.
     ampl
-        The amplitude of the sine.
+        The amplitude :math:`A` of the sine.
 
     See Also
     --------
@@ -1060,9 +1097,11 @@ class Sin(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * sin (2 * pi * (x - offset) / period)
+    .. math::
+
+        f(x) = A * \sin(\frac{2 \pi * (x - offset)}{P})
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -1086,14 +1125,14 @@ class Sin(RegriddableModel1D):
 
 
 class Sqrt(RegriddableModel1D):
-    """One-dimensional square root function.
+    r"""One-dimensional square root function.
 
     Attributes
     ----------
     offset
         The offset of the model.
     ampl
-        The amplitude of the model.
+        The amplitude :math:`A` of the model.
 
     See Also
     --------
@@ -1101,9 +1140,11 @@ class Sqrt(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * sqrt (x - offset)
+    .. math::
+
+        f(x) = A * \sqrt{x - offset}
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -1156,6 +1197,7 @@ class StepHi1D(RegriddableModel1D):
         self.xcut = Parameter(name, 'xcut', 0)
         self.ampl = Parameter(name, 'ampl', 1, 0)
         ArithmeticModel.__init__(self, name, (self.xcut, self.ampl))
+        self.cache = 0
 
     def guess(self, dep, *args, **kwargs):
         cut = guess_bounds(args[0], False)
@@ -1205,6 +1247,7 @@ class StepLo1D(RegriddableModel1D):
         self.xcut = Parameter(name, 'xcut', 0)
         self.ampl = Parameter(name, 'ampl', 1, 0)
         ArithmeticModel.__init__(self, name, (self.xcut, self.ampl))
+        self.cache = 0
 
     def guess(self, dep, *args, **kwargs):
         cut = guess_bounds(args[0], False)
@@ -1219,16 +1262,16 @@ class StepLo1D(RegriddableModel1D):
 
 
 class Tan(RegriddableModel1D):
-    """One-dimensional tan function.
+    r"""One-dimensional tan function.
 
     Attributes
     ----------
     period
-        The period of the tangent, in units of the independent axis.
+        The period :math:`P` of the tangent, in units of the independent axis.
     offset
         The offset (related to the phase) of the tangent.
     ampl
-        The amplitude of the tangent.
+        The amplitude :math:`A` of the tangent.
 
     See Also
     --------
@@ -1236,9 +1279,11 @@ class Tan(RegriddableModel1D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x) = ampl * tan (2 * pi * (x - offset) / period)
+    .. math::
+
+        f(x) = A * \tan(\frac{2 \pi * (x - offset)}{P})
 
     and for an integrated grid it is the integral of this over
     the bin.
@@ -1325,6 +1370,7 @@ class Box2D(RegriddableModel2D):
         param_apply_limits(yhi, self.yhi, **kwargs)
         param_apply_limits(norm, self.ampl, **kwargs)
 
+    @modelCacher
     def calc(self, p, *args, **kwargs):
         kwargs = clean_kwargs2d(self, kwargs)
         return _modelfcts.box2d(p, *args, **kwargs)
@@ -1359,6 +1405,7 @@ class Const2D(RegriddableModel2D, Const):
         Const.__init__(self, name)
         self.cache = 0
 
+    @modelCacher
     def calc(self, p, *args, **kwargs):
         kwargs = clean_kwargs2d(self, kwargs)
         return _modelfcts.const2d(p, *args, **kwargs)
@@ -1457,31 +1504,32 @@ class Delta2D(RegriddableModel2D):
         param_apply_limits(ypos, self.ypos, **kwargs)
         param_apply_limits(norm, self.ampl, **kwargs)
 
+    @modelCacher
     def calc(self, p, *args, **kwargs):
         kwargs = clean_kwargs2d(self, kwargs)
         return _modelfcts.delta2d(p, *args, **kwargs)
 
 
 class Gauss2D(RegriddableModel2D):
-    """Two-dimensional gaussian function.
+    r"""Two-dimensional gaussian function.
 
     Attributes
     ----------
     fwhm
         The Full-Width Half Maximum of the gaussian along the major
         axis. It is related to the sigma value by:
-        FWHM = sqrt(8 * log(2)) * sigma.
+        :math:`FWHM = \sqrt{8 \log 2} * \sigma`.
     xpos
         The center of the gaussian on the x0 axis.
     ypos
         The center of the gaussian on the x1 axis.
     ellip
-        The ellipticity of the gaussian.
+        The ellipticity :math:`\epsilon` of the gaussian.
     theta
         The angle of the major axis. It is in radians, measured
         counter-clockwise from the X0 axis (i.e. the line X1=0).
     ampl
-        The amplitude refers to the maximum peak of the model.
+        The amplitude :math:`A` of the gaussian. It refers to the maximum peak of the model.
 
     See Also
     --------
@@ -1489,30 +1537,30 @@ class Gauss2D(RegriddableModel2D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x0,x1) = ampl * exp(-4 * log(2) * r(x0,x1)^2)
+    .. math::
 
-        r(x0,x1)^2 = xoff(x0,x1)^2 * (1-ellip)^2 + yoff(x0,x1)^2
-                     -------------------------------------------
-                                fwhm^2 * (1-ellip)^2
+        f(x_0,x_1) =& A * e^{-4 \log(2) * r(x_0,x_1)^2}
 
-        xoff(x0,x1) = (x0 - xpos) * cos(theta) + (x1 - ypos) * sin(theta)
+        r(x_0,x_1)^2 =& \frac{\Delta x^2 * (1-\epsilon)^2 + \Delta y^2}{fwhm^2 * (1-\epsilon)^2}
 
-        yoff(x0,x1) = (x1 - ypos) * cos(theta) - (x0 - xpos) * sin(theta)
+        \Delta x =& (x_0 - xpos) * \cos(\theta) + (x_1 - ypos) * \sin(\theta)
+
+        \Delta y =& (x_1 - ypos) * \cos(\theta) - (x_0 - xpos) * \sin(\theta)
 
     The grid version is evaluated by adaptive multidimensional
     integration scheme on hypercubes using cubature rules, based
-    on code from HIntLib ([1]_) and GSL ([2]_).
+    on code from HIntLib [1]_ and GSL [2]_.
 
     References
     ----------
 
     .. [1] HIntLib - High-dimensional Integration Library
-           http://mint.sbg.ac.at/HIntLib/
+           https://github.com/JohannesBuchner/HIntLib
 
     .. [2] GSL - GNU Scientific Library
-           http://www.gnu.org/software/gsl/
+           https://www.gnu.org/software/gsl/
 
     """
 
@@ -1547,13 +1595,14 @@ class Gauss2D(RegriddableModel2D):
         param_apply_limits(norm, self.ampl, **kwargs)
         param_apply_limits(fwhm, self.fwhm, **kwargs)
 
+    @modelCacher
     def calc(self, p, *args, **kwargs):
         kwargs = clean_kwargs2d(self, kwargs)
         return _modelfcts.gauss2d(p, *args, **kwargs)
 
 
 class SigmaGauss2D(Gauss2D):
-    """Two-dimensional gaussian function (varying sigma).
+    r"""Two-dimensional gaussian function (varying sigma).
 
     Attributes
     ----------
@@ -1569,7 +1618,7 @@ class SigmaGauss2D(Gauss2D):
         The angle of the major axis. It is in radians, measured
         counter-clockwise from the X0 axis (i.e. the line X1=0).
     ampl
-        The amplitude refers to the maximum peak of the model.
+        The amplitude :math:`A` refers to the maximum peak of the model.
 
     See Also
     --------
@@ -1577,30 +1626,30 @@ class SigmaGauss2D(Gauss2D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points (x0, x1) is:
 
-        f(x0,x1) = ampl * exp(-r(x0,x1)^2 / 2)
+    .. math::
 
-        r(x0,x1)^2 = xoff(x0,x1)^2 + yoff(x0,x1)^2
-                     -------------   -------------
-                       sigma_a^2       sigma_b^2
+        f(x_0,x_1) =& A * e^{-\frac{1}{2}r(x_0,x_1)^2}
 
-        xoff(x0,x1) = (x0 - xpos) * cos(theta) + (x1 - ypos) * sin(theta)
+        r(x_0,x_1)^2 =& \frac{\Delta x^2}{\sigma_a^2} + \frac{\Delta y^2}{\sigma_b^2}
 
-        yoff(x0,x1) = (x1 - ypos) * cos(theta) - (x0 - xpos) * sin(theta)
+        \Delta x =& (x_0 - xpos) * \cos(\theta) + (x_1 - ypos) * \sin(\theta)
+
+        \Delta y =& (x_1 - ypos) * \cos(\theta) - (x_0 - xpos) * \sin(\theta)
 
     The grid version is evaluated by adaptive multidimensional
     integration scheme on hypercubes using cubature rules, based
-    on code from HIntLib ([1]_) and GSL ([2]_).
+    on code from HIntLib [1]_ and GSL [2]_.
 
     References
     ----------
 
     .. [1] HIntLib - High-dimensional Integration Library
-           http://mint.sbg.ac.at/HIntLib/
+           https://github.com/JohannesBuchner/HIntLib
 
     .. [2] GSL - GNU Scientific Library
-           http://www.gnu.org/software/gsl/
+           https://www.gnu.org/software/gsl/
 
     """
 
@@ -1628,31 +1677,32 @@ class SigmaGauss2D(Gauss2D):
         param_apply_limits(fwhm, self.sigma_b, **kwargs)
         param_apply_limits(norm, self.ampl, **kwargs)
 
+    @modelCacher
     def calc(self, p, *args, **kwargs):
         kwargs = clean_kwargs2d(self, kwargs)
         return _modelfcts.sigmagauss2d(p, *args, **kwargs)
 
 
 class NormGauss2D(RegriddableModel2D):
-    """Two-dimensional normalised gaussian function.
+    r"""Two-dimensional normalised gaussian function.
 
     Attributes
     ----------
     fwhm
         The Full-Width Half Maximum of the gaussian along the major
         axis. It is related to the sigma value by:
-        FWHM = sqrt(8 * log(2)) * sigma.
+        :math:`\mathrm{FWHM} = \sqrt{8 \log 2} \sigma`.
     xpos
         The center of the gaussian on the x0 axis.
     ypos
         The center of the gaussian on the x1 axis.
     ellip
-        The ellipticity of the gaussian.
+        The ellipticity :math:`\epsilon` of the gaussian.
     theta
         The angle of the major axis. It is in radians, measured
         counter-clockwise from the X0 axis (i.e. the line X1=0).
     ampl
-        The amplitude refers to the integral of the model over the
+        The amplitude :math:`A` refers to the integral of the model over the
         range -infinity to infinity for both axes.
 
     See Also
@@ -1661,32 +1711,30 @@ class NormGauss2D(RegriddableModel2D):
 
     Notes
     -----
-    The functional form of the model for points is::
+    The functional form of the model for points is:
 
-        f(x0,x1) = 4 * log(2) * ampl * exp(-4 * log(2) * r(x0,x1)^2)
-                   -------------------------------------------------
-                       pi * fwhm * fwhm * sqrt(1 - ellip * ellip)
+    .. math::
 
-        r(x0,x1)^2 = xoff(x0,x1)^2 * (1-ellip)^2 + yoff(x0,x1)^2
-                     -------------------------------------------
-                                 fwhm^2 * (1-ellip)^2
+        f(x_0,x_1) =& \frac{4 log(2) * A * e^{-4 * log(2) * r(x_0,x_1)^2}}{\pi * fwhm^2 * \sqrt{1 - \epsilon^2}}
 
-        xoff(x0,x1) = (x0 - xpos) * cos(theta) + (x1 - ypos) * sin(theta)
+        r(x_0,x_1)^2 =& \frac{\Delta x^2 * (1-\epsilon)^2 + \Delta y^2}{fwhm^2 * (1-\epsilon)^2}
 
-        yoff(x0,x1) = (x1 - ypos) * cos(theta) - (x0 - xpos) * sin(theta)
+        \Delta x =& (x_0 - xpos) * \cos(\theta) + (x_1 - ypos) * \sin(\theta)
+
+        \Delta y =& (x_1 - ypos) * \cos(\theta) - (x_0 - xpos) * \sin(\theta)
 
     The grid version is evaluated by adaptive multidimensional
     integration scheme on hypercubes using cubature rules, based
-    on code from HIntLib ([1]_) and GSL ([2]_).
+    on code from HIntLib [1]_ and GSL [2]_.
 
     References
     ----------
 
     .. [1] HIntLib - High-dimensional Integration Library
-           http://mint.sbg.ac.at/HIntLib/
+           https://github.com/JohannesBuchner/HIntLib
 
     .. [2] GSL - GNU Scientific Library
-           http://www.gnu.org/software/gsl/
+           https://www.gnu.org/software/gsl/
 
     """
 
@@ -1728,6 +1776,7 @@ class NormGauss2D(RegriddableModel2D):
                 ampl[key] *= norm
         param_apply_limits(ampl, self.ampl, **kwargs)
 
+    @modelCacher
     def calc(self, p, *args, **kwargs):
         kwargs = clean_kwargs2d(self, kwargs)
         return _modelfcts.ngauss2d(p, *args, **kwargs)
@@ -1838,6 +1887,7 @@ class Polynom2D(RegriddableModel2D):
         param_apply_limits(c22, self.cx2y1, **kwargs)
         param_apply_limits(c22, self.cx2y2, **kwargs)
 
+    @modelCacher
     def calc(self, p, *args, **kwargs):
         kwargs = clean_kwargs2d(self, kwargs)
         return _modelfcts.poly2d(p, *args, **kwargs)
@@ -1863,6 +1913,9 @@ class TableModel(ArithmeticModel):
 
     The model values - the y argument to `load` - are multiplied by
     the `ampl` parameter of the model.
+
+    ... deprecated:: 4.19.0
+        Use the FixedTableModel or InterpolatedTableModel1D classes instead.
 
     Attributes
     ----------
@@ -1909,7 +1962,7 @@ class TableModel(ArithmeticModel):
 
     The model can be used for data when the independent axis is either
     not useful - such as for an image mask - or the data does not have
-    a meaningful independent axis, as in the the independent variable
+    a meaningful independent axis, as in the independent variable
     being an index for a star and the dependent axis is a property of
     each star. In this case the x argument to `load` is set to `None`,
     which means that no interpolation is used and that the `fold`
@@ -2000,6 +2053,10 @@ class TableModel(ArithmeticModel):
         self._method = linear_interp
         self.ampl = Parameter(name, 'ampl', 1)
         ArithmeticModel.__init__(self, name, (self.ampl,))
+        warn("TableModel is deprecated and will be removed in a future version. "
+             "Use FixedTableModel (if only setting y values) "
+             "or InterpolatedTableModel1D (if setting both x and y values).",
+             category=DeprecationWarning)
 
     def load(self, x, y):
         """Set the model values.
@@ -2165,6 +2222,448 @@ class TableModel(ArithmeticModel):
 
         raise ModelErr("filtermismatch", 'table model',
                        f"data, ({len(self.__y)} vs {len(x0)})")
+
+
+
+class TableModelBase(ArithmeticModel, metaclass=ABCMeta):
+    """Tabulated values are linearly scaled and may be interpolated.
+
+    This is an abstract base class.
+    """
+
+    def __init__(self, name='tablemodelbase'):
+        self._y = None
+        self.filename = None
+        self.ampl = Parameter(name, 'ampl', 1)
+        super().__init__( name, (self.ampl,))
+
+    def get_y(self):
+        """Return the dependent axis or None.
+
+        See Also
+        --------
+        get_x, load
+
+        """
+        return self._y
+
+    # A simplified version of sherpa.data._check, which is not
+    # used here to avoid circular dependencies. Rather than raise
+    # DataErr, we raise ModelErr with a similar message.
+    #
+    def _check_array(self, val):
+        if val is None:
+            return None
+
+        val = numpy.asarray(val)
+        if val.ndim != 1:
+            raise ModelErr("Array must be 1D or None")
+
+        # Check we can add 0 to the values. This is to try and
+        # catch cases when a string column is passed to load. It
+        # will not catch all possible problem cases. An
+        # alternative would be to check
+        #    isinstance(val[0], numbers.Number)
+        # but it's not clear which is best.
+        #
+        # We could also check whether values are np.isfinite() but
+        # users may want to read in bad values that we then always
+        # mask out.
+        #
+        try:
+            val + 0
+        except Exception:
+            raise ModelErr(f"Unable to treat array as numeric: {val}") from None
+
+        return val
+
+
+class FixedTableModel(TableModelBase):
+    """Tabulated values are linearly scaled and may be interpolated.
+
+    The `load` method is used to read in the tabular data.
+    The model must have the same size as the y values of the data, and
+    the `fold` method must be sent the data object to be fit
+    before a fit is made if the data is filtered in any way,
+    **because the model will otherwise not know which values to use**.
+
+    The model values - the y argument to `load` - are multiplied by
+    the `ampl` parameter of the model.
+
+    Attributes
+    ----------
+    ampl
+        The linear scaling factor for the table values
+
+    Notes
+    -----
+    The model has `ndim` set to `None` as it can be used for any
+    dimension of data.
+
+    The model ignores the integrate setting.
+
+    See Also
+    --------
+    Const1D, Scale1D, InterpolatedTableModel1D
+
+    Examples
+    --------
+
+    If the x array is given to the `load` call then the model can
+    interpolate from the requested grid onto the load data (the
+    default is linear interpolation):
+
+    The model can be used for data when the independent axis is either
+    not useful - such as for an image mask - or the data does not have
+    a meaningful independent axis, e.g. the independent variable
+    being an index for a star and the dependent axis is a property of
+    each star. In this case the `fold`
+    method must be used if the data has been filtered in any way, but
+    it's safest to always use it:
+
+    >>> from sherpa.models.basic import FixedTableModel
+    >>> from sherpa.data import Data1D
+    >>> from sherpa.fit import Fit
+    >>> d = Data1D('data', [1, 2, 3, 4, 5], [1.2, .4, 2.2, .3, 1.])
+    >>> d.staterror = [.2, .2, .2, .2, .2]
+    >>> tm1 = FixedTableModel('tabmodel')
+    >>> tm1.load([.6, .2, 1.1, .2, .5])
+    >>> print(tm1.ampl.val)
+    1.0
+    >>> tm1.fold(d)
+    >>> fit1 = Fit(d, tm1)
+    >>> res1 = fit1.fit()
+    >>> print(tm1.ampl.val)
+    1.9894736842102083
+
+    In this case the `fold` method is necessary, to ensure that the
+    fit only uses the valid data bins:
+
+    >>> import numpy as np
+    >>> y = np.ma.masked_invalid([np.nan, np.nan, 2.2, .3, 1.])
+    >>> d = Data1D('data', [1, 2, 3, 4, 5], y)
+    >>> d.staterror = [.2, .2, .2, .2, .2]
+    >>> tm2 = FixedTableModel('tabmodel')
+    >>> tm2.load([.6, .2, 1.1, .2, .5])
+    >>> tm2.fold(d)
+    >>> print(tm2.ampl.val)
+    1.0
+    >>> fit2 = Fit(d, tm2)
+    >>> res2 = fit2.fit()
+    >>> print(tm2.ampl.val)
+    1.9866666666663104
+
+    The masking also holds if the notice or ignore method has been
+    used on the dataset:
+
+    >>> d = Data1D('data', [1, 2, 3, 4, 5], [1.2, .4, 2.2, .3, 1])
+    >>> d.staterror = [.2, .2, .2, .2, .2]
+    >>> d.ignore(xhi=2)
+    >>> tm3 = FixedTableModel('tabmodel')
+    >>> tm3.load([.6, .2, 1.1, .2, .5])
+    >>> tm3.fold(d)
+    >>> print(tm3.ampl.val)
+    1.0
+    >>> fit3 = Fit(d, tm3)
+    >>> res = fit3.fit()
+    >>> print(tm3.ampl.val)
+    1.9866666666663104
+
+    """
+    def __init__(self, name='fixedtablemodel', y=None):
+        self._filtered_y = None
+        super().__init__(name)
+        self.load(y)
+
+    def load(self, y: Sequence | None):
+        """Set the model values.
+
+        Parameters
+        ----------
+        y : Sequence
+           The model values.
+
+        See Also
+        --------
+        get_x, get_y
+
+        """
+        self._y = self._check_array(y)
+
+        # clear the filtered array
+        self._filtered_y = None
+
+    def fold(self, data):
+        """Ensure the model matches the data filter.
+
+        This should be called after load, to ensure that any existing
+        filter is applied correctly during a fit.
+
+        Parameters
+        ----------
+        data : sherpa.data.Data instance
+           An object with a mask attribute.
+
+        """
+
+        if self._y is None:
+            raise ModelErr("The tablemodel's load method must be called first")
+
+        # Clear out the setting. If needed it will get reset.
+        #
+        self._filtered_y = None
+
+        # What should we do with data.mask = {True, False}?
+        #
+        mask = data.mask
+        if not numpy.iterable(mask):
+            return
+
+        # At this point we know mask is an iterable, so it should
+        # match the y data of the model.
+        #
+        if len(mask) != len(self._y):
+            raise ModelErr("filtermismatch", 'table model',
+                           f"data, ({len(self._y)} vs {len(mask)})")
+
+        self._filtered_y = self._y[mask]
+
+    def calc(self, p, x0, x1=None, *args, **kwargs):
+        """Evaluate the model.
+
+        The load method must have been called first.
+        """
+        if self._y is None:
+            raise ModelErr("The tablemodel's load method must be called first")
+
+        if (self._filtered_y is not None and
+              len(x0) == len(self._filtered_y)):
+            return p[0] * self._filtered_y
+
+        if len(x0) == len(self._y):
+            return p[0] * self._y
+
+        raise ModelErr("filtermismatch", 'table model',
+                       f"data, ({len(self._y)} vs {len(x0)})")
+
+class InterpolatedTableModel1D(TableModelBase):
+    """Tabulated values are linearly scaled and may be interpolated.
+
+    The `load` method is used to read in the tabular data and model
+    evaluation will interpolate the requested grid onto the data, with the
+    interpolation scheme controlled by the `method` attribute.
+
+    The model values - the y argument to `load` - are multiplied by
+    the `ampl` parameter of the model.
+
+    Parameters
+    ----------
+    name : str, optional
+        The name of the model, by default 'interpolatedtablemodel1d'
+    x : sequence, optional
+        The independent axis values, by default None
+    y : sequence, optional
+        The dependent axis values, by default None
+    method : callable, optional
+        The interpolation method, by default `sherpa.utils.linear_interp`.
+    integrate_method : callable, optional
+        The integration method, by default
+        `sherpa.utils.integrate_tabulated_function`.
+    integrate_kwargs : dict, optional
+        Used to pass extra parameters to the integrator.
+        If not specified or `None`, no extra arguments are passed to the integrator.
+    ----------
+    ampl
+        The linear scaling factor for the table values
+
+    See Also
+    --------
+    Const1D, Scale1D, FixedTableModel
+
+    Examples
+    --------
+
+    The model can interpolate the loaded data onto the requested grid
+    (the default is linear interpolation):
+
+    >>> tm = InterpolatedTableModel1D()
+    >>> tm.load([10, 20, 25, 30], [14, 12, 17, 18])
+    >>> tm.ampl = 10
+    >>> tm([15, 20, 27])
+    array([130., 120., 174.])
+
+    The `method` attribute can be changed to select a different
+    interpolation scheme: it requires a function that accepts (xout,
+    xin, yin) and returns yout which are the interpolated values of
+    xin,yin onto the grid xout:
+
+    >>> from sherpa.utils import neville
+    >>> tm.method = neville
+    >>> tm([15, 20, 27])
+    array([ 90.   , 120.   , 182.16])
+    """
+    ndim = 1
+
+    def __init__(self, name: str='interpolatedtablemodel1d',
+                 x: Sequence | None=None, y: Sequence | None=None,
+                 method: Callable = linear_interp,
+                 integrate_method: Callable = integrate_tabulated_function,
+                 integrate_kwargs: dict| None = None):
+        self._x = None
+        self._method = method
+        self._integrate_kwargs: dict = integrate_kwargs if integrate_kwargs is not None else {}
+        self._integrate_method = integrate_method
+        super().__init__(name)
+        self.load(x, y)
+
+    @property
+    def method(self):
+        """The interpolation method.
+
+        The method argument is a function that accepts arguments (x_out,
+        x_in, y_in) and returns the y_out values from interpolating x_out onto
+        (x_in, y_in). The default is linear interpolation
+        (`sherpa.utils.linear_interp`).
+        """
+        return self._method
+
+    @method.setter
+    def method(self, val):
+        self._method = val
+
+        # as the method affects the cache, clear it (we could skip
+        # this if the method has not changed but is it worth it?)
+        #
+        self.cache_clear()
+
+    @property
+    def integrate_method(self):
+        """The integration method.
+
+        Only used if the `integrate` attribute is set to True.
+        """
+        return self._integrate_method
+
+    @integrate_method.setter
+    def integrate_method(self, val):
+        self._integrate_method = val
+
+        # as the method affects the cache, clear it (we could skip
+        # this if the method has not changed but is it worth it?)
+        #
+        self.cache_clear()
+
+    @property
+    def integrate_kwargs(self):
+        '''Used to pass extra parameters to the integrator
+
+        Only used if the `integrate` attribute is set to True.
+        This is a dictionary with key corresponding to the keyword arguments
+        of the integrator.
+        If the entire dictionary is replaced, the model cache is reset since the
+        output will change. However, since dictionary are mutable in Python, this
+        will not detect if a single value in the dictionary is changed.
+        If relevant, the cache can be cleared manually by calling the `cache_clear` method.
+        '''
+        return self._integrate_kwargs
+
+    @integrate_kwargs.setter
+    def integrate_kwargs(self, val):
+
+        self._integrate_kwargs = val
+
+        # as the method affects the cache, clear it (we could skip
+        # this if the method has not changed but is it worth it?)
+        #
+        self.cache_clear()
+
+
+    def load(self, x, y):
+        """Set the model values.
+
+        Parameters
+        ----------
+        x, y : sequence
+           The model values. It is expected that either both are
+           given, and have the same number of elements, or that only y
+           is set, although the model can be cleared by setting both
+           to None. If x is given then the data is saved after being
+           sorted into increasing order of x.
+
+        See Also
+        --------
+        get_x, get_y
+
+        """
+
+        # Is there a reason to still accept None here?
+        # Presumably you have data to set if you call "load".
+        if (x is not None and y is None):
+            raise ModelErr("y must be set if x is set")
+        if (x is None and y is not None):
+            raise ModelErr("x and y must be set together or both be None")
+        # Clear the cache. We could avoid doing this if the
+        # data has not changed but this is not worth the
+        # complexity.
+        #
+        self.cache_clear()
+
+        self._y = self._check_array(y)
+        self._x = self._check_array(x)
+
+        # The latter two conditions are just there to make type-checkers happy.
+        # If x is None, then _x  is None as well, since it's set from x just above,
+        # and the checks on the top of this method ensure that either both x and y
+        # are None or neither of them is.
+        if x is None or (self._x is None) or (self._y is None):
+            return
+
+        nx = len(self._x)
+        ny = len(self._y)
+        if nx != ny:
+            raise ModelErr(f"size mismatch between x and y: {nx} vs {ny}")
+
+        # Ensure the data is sorted.
+        #
+        idx = self._x.argsort()
+        self._y = self._y[idx]
+        self._x = self._x[idx]
+
+    def get_x(self):
+        """Return the independent axis or None.
+
+        See Also
+        --------
+        get_y, load
+
+        """
+        return self._x
+
+
+    @modelCacher1d
+    def _calc_interpolate(self, x0):
+        return interpolate(x0, self._x, self._y, function=self.method)
+
+    @modelCacher1d
+    def _calc_integrate(self, x0, x1):
+        return integrate(x0, x1, self._x, self._y,
+                         interpolate_func=self.method,
+                         integrate_func=self.integrate_method,
+                         **self.integrate_kwargs)
+
+    def calc(self, p, x0, x1=None, *args, **kwargs):
+        """Evaluate the model.
+
+        The load method must have been called first to set the values that
+        should be interpolated.
+        """
+        if self._y is None:
+            raise ModelErr("The tablemodel's load method must be called first")
+
+        if self.integrate and x1 is not None:
+            return p[0] * self._calc_integrate(x0, x1)
+
+        return p[0] * self._calc_interpolate(x0)
 
 
 class UserModel(ArithmeticModel):

@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2010, 2015 - 2024
+#  Copyright (C) 2010, 2015-2026
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -20,40 +20,64 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Sequence
 from configparser import ConfigParser
-import copy
+from contextlib import suppress
+from copy import deepcopy
 import copyreg as copy_reg
 from dataclasses import dataclass
 import importlib
+import inspect
 import logging
 import os
 import pickle
 import sys
-from typing import Any, Callable, Literal, Optional, Sequence, \
-    TypeVar, Union, overload
+from typing import Any, Literal, TypeVar, overload
 
 import numpy as np
 
-from sherpa import get_config
+# This provides warning messages to the user when optional parts of
+# the system are not available, such as plotting and I/O backends. The
+# required modules are "re-loaded" below.
+#
 import sherpa.all
+
+from sherpa import get_config
+
+import sherpa.data
 from sherpa.data import Data, DataSimulFit
+import sherpa.estmethods
 from sherpa.estmethods import EstMethod
 from sherpa.fit import Fit, FitResults
-from sherpa.models.basic import TableModel
+import sherpa.instrument
+import sherpa.io
+import sherpa.image
+import sherpa.models
+from sherpa.models.basic import FixedTableModel, InterpolatedTableModel1D
+import sherpa.models.model
 from sherpa.models.model import Model, SimulFitModel
+from sherpa.models.parameter import Parameter
 from sherpa.models.template import add_interpolator, create_template_model, \
     reset_interpolators
+import sherpa.optmethods
 from sherpa.optmethods import OptMethod
-from sherpa.plot import Plot, MultiPlot, set_backend, get_per_plot_kwargs
+import sherpa.plot
+from sherpa.plot import Plot, HistogramPlot, MultiPlot, \
+    set_backend, get_per_plot_kwargs
+import sherpa.sim
+from sherpa.sim.sample import ClipValue
+import sherpa.stats
 from sherpa.stats import Stat, UserStat
+import sherpa.utils
 from sherpa.utils import NoNewAttributesAfterInit, is_subclass, \
     export_method, send_to_pager
 from sherpa.utils.err import ArgumentErr, ArgumentTypeErr, \
     DataErr, IdentifierErr, IOErr, ModelErr, ParameterErr, PlotErr, \
     SessionErr
+from sherpa.utils.logging import SherpaVerbosity
 from sherpa.utils.numeric_types import SherpaFloat
 from sherpa.utils.random import RandomType
-from sherpa.utils.types import IdType
+from sherpa.utils.types import ArrayType, IdType, IdTypes, PrefsType
 
 info = logging.getLogger(__name__).info
 warning = logging.getLogger(__name__).warning
@@ -71,7 +95,8 @@ BUILTINS = sys.modules["builtins"]
 _builtin_symbols_ = tuple(BUILTINS.__dict__.keys())
 
 
-ModelType = Union[Model, str]
+ModelType = Model | str
+
 T = TypeVar("T")
 
 
@@ -107,7 +132,7 @@ def _is_str(val):
     return isinstance(val, (str, ))
 
 
-def get_plot_prefs(plotobj):
+def get_plot_prefs(plotobj) -> PrefsType:
     """Return the preferences for the plot object.
 
     The current preference design has the attribute name be different
@@ -192,9 +217,9 @@ def _get_filter(data):
 
 
 def report_filter_change(idstr: str,
-                         ofilter: Optional[str],
-                         nfilter: Optional[str],
-                         xlabel: Optional[str] = None
+                         ofilter: str | None,
+                         nfilter: str | None,
+                         xlabel: str | None = None
                          ) -> None:
     """Report the filter change for ignore/filter.
 
@@ -271,7 +296,7 @@ def report_filter_change(idstr: str,
 
 
 def notice_data_range(get_data: Callable[[IdType], Data],
-                      ids: Sequence[IdType],
+                      ids: IdTypes,
                       lo, hi,
                       kwargs) -> None:
     """Filter each dataset and report the change in filter.
@@ -328,13 +353,13 @@ def notice_data_range(get_data: Callable[[IdType], Data],
 
 @overload
 def calc_multiplot_size(rows: int,
-                        cols: Optional[int],
+                        cols: int | None,
                         nplots: int
                         ) -> tuple[int, int]:
     ...
 
 @overload
-def calc_multiplot_size(rows: Optional[int],
+def calc_multiplot_size(rows: int | None,
                         cols: int,
                         nplots: int
                         ) -> tuple[int, int]:
@@ -375,6 +400,12 @@ def calc_multiplot_size(rows, cols, nplots):
     return nrows, ncols
 
 
+def cpy(obj: T, copy: bool) -> T:
+    """Return the object or a copy of it."""
+
+    return deepcopy(obj) if copy else obj
+
+
 ###############################################################################
 #
 # Pickling support
@@ -393,8 +424,8 @@ def reduce_ufunc(func):
     modname = getattr(func, '__module__', 'numpy')
     funcname = func.__name__
     if func is not getattr(sys.modules[modname], funcname, None):
-        raise ValueError("module '%s' does not contain ufunc '%s'" %
-                         (modname, funcname))
+        raise ValueError(f"module '{modname}' does not contain "
+                         f"ufunc '{funcname}'")
     return (construct_ufunc, (modname, funcname))
 
 
@@ -499,7 +530,7 @@ def read_template_model(modelname, templatefile,
         if ntcols != 2:
             raise IOErr("wrongnumcols", 2, ntcols)
 
-        tm = TableModel(filename)
+        tm = InterpolatedTableModel1D(filename)
         tm.method = method  # interpolation method
         tm.load(*tcols)
         tm.ampl.freeze()
@@ -665,7 +696,8 @@ def _assign_model_to_main(name: str, model: Model) -> None:
     """
     # Ask sys what the __main__ module is; packages such
     # as IPython can add their own __main__ module.
-    model.name = '%s.%s' % (type(model).__name__.lower(), name)
+    lname = type(model).__name__.lower()
+    model.name = f'{lname}.{name}'
     _assign_obj_to_main(name, model)
 
 
@@ -796,7 +828,8 @@ class FitStore:
 
 def get_components_helper(getfunc: Callable[..., Plot],
                           model: Model,
-                          idval: IdType) -> MultiPlot:
+                          idval: IdType
+                          ) -> MultiPlot:
     """Handle get_source/model_components_plot.
 
     Iterate through each term in the source model.
@@ -805,7 +838,9 @@ def get_components_helper(getfunc: Callable[..., Plot],
     out = MultiPlot()
     cpts = sherpa.models.model.model_deconstruct(model)
     for cpt in cpts:
-        plotobj = getfunc(id=idval, model=cpt, recalc=True)
+        # Copy over the plot as otherwise they will all be set
+        # to the last cpt.
+        plotobj = getfunc(id=idval, model=cpt, recalc=True, copy=True)
         out.add(plotobj)
 
     out.title = "Component plot"
@@ -1102,7 +1137,7 @@ class Session(NoNewAttributesAfterInit):
             'source_component': sherpa.image.ComponentSourceImage()
         }
 
-    def get_rng(self) -> Optional[RandomType]:
+    def get_rng(self) -> RandomType | None:
         """Return the RNG generator in use.
 
         The return can be None, which means that the routines in
@@ -1122,7 +1157,7 @@ class Session(NoNewAttributesAfterInit):
 
         return self._rng
 
-    def set_rng(self, rng: Optional[RandomType]) -> None:
+    def set_rng(self, rng: RandomType | None) -> None:
         """Set the RNG generator.
 
         .. versionadded:: 4.16.0
@@ -1282,11 +1317,8 @@ class Session(NoNewAttributesAfterInit):
         """
         _check_str_type(filename, "filename")
 
-        fin = open(filename, 'rb')
-        try:
+        with open(filename, 'rb') as fin:
             obj = pickle.load(fin)
-        finally:
-            fin.close()
 
         if not isinstance(obj, Session):
             raise ArgumentErr('nosession', filename)
@@ -1311,83 +1343,104 @@ class Session(NoNewAttributesAfterInit):
             for name, cmpt in self._model_components.items():
                 self._model_autoassign_func(name, cmpt)
 
-    def _get_show_data(self, id: Optional[IdType] = None) -> str:
-        data_str = ''
-        ids = self.list_data_ids()
-        if id is not None:
-            ids = [self._fix_id(id)]
-        for id in ids:
-            data_str += 'Data Set: %s\n' % id
-            data_str += str(self.get_data(id)) + '\n\n'
-        return data_str
+    def _get_show_helper(self,
+                         checkfunc: Callable[[IdType], bool] | None,
+                         labelfunc: Callable[[IdType], str],
+                         idarg: IdType | None = None,
+                         ) -> str:
+        """Helper return for _get_show_xxx calls with an id.
 
-    def _get_show_filter(self, id: Optional[IdType] = None) -> str:
-        filt_str = ''
-        ids = self.list_data_ids()
-        if id is not None:
-            ids = [self._fix_id(id)]
-        for id in ids:
-            filt_str += 'Data Set Filter: %s\n' % id
-            filt_str += self.get_data(id).get_filter_expr() + '\n\n'
-        return filt_str
+        checkfunc determines whether the id value should be
+        processed (if None, there is no check), and labelfunc
+        returns the actual text for the identifier.
 
-    def _get_show_model(self, id: Optional[IdType] = None) -> str:
-        model_str = ''
-        ids = self.list_data_ids()
+        """
+
+        if idarg is None:
+            ids = self.list_data_ids()
+        else:
+            ids = [self._fix_id(idarg)]
+
+        out = ''
+        for idval in ids:
+            if checkfunc is None or checkfunc(idval):
+                out += f"{labelfunc(idval)}\n\n"
+
+        return out
+
+    def _get_show_data(self, id: IdType | None = None) -> str:
+
+        def get(idval):
+            istr = self.get_data(idval)
+            return f"Data Set: {idval}\n{istr}"
+
+        return self._get_show_helper(None, get, id)
+
+    def _get_show_filter(self, id: IdType | None = None) -> str:
+
+        def get(idval):
+            istr = self.get_data(idval).get_filter_expr()
+            return f"Data Set Filter: {idval}\n{istr}"
+
+        return self._get_show_helper(None, get, id)
+
+    def _get_show_model(self, id: IdType | None = None) -> str:
+
         mdl_ids = self.list_model_ids()
-        if id is not None:
-            ids = [self._fix_id(id)]
-        for id in ids:
-            if id in mdl_ids:
-                model_str += 'Model: %s\n' % id
-                model_str += str(self.get_model(id)) + '\n\n'
-        return model_str
+        def check(idval):
+            return idval in mdl_ids
 
-    def _get_show_source(self, id: Optional[IdType] = None) -> str:
-        model_str = ''
-        ids = self.list_data_ids()
+        def get(idval):
+            istr = self.get_model(idval)
+            return f"Model: {idval}\n{istr}"
+
+        return self._get_show_helper(check, get, id)
+
+    def _get_show_source(self, id: IdType | None = None) -> str:
+
         src_ids = self._sources.keys()
-        if id is not None:
-            ids = [self._fix_id(id)]
-        for id in ids:
-            if id in src_ids:
-                model_str += 'Model: %s\n' % id
-                model_str += str(self.get_source(id)) + '\n\n'
-        return model_str
+        def check(idval):
+            return idval in src_ids
 
-    def _get_show_kernel(self, id: Optional[IdType] = None) -> str:
-        kernel_str = ''
-        ids = self.list_data_ids()
-        if id is not None:
-            ids = [self._fix_id(id)]
-        for id in ids:
-            if id in self._psf.keys():
-                kernel_str += 'PSF Kernel: %s\n' % id
-                # Show the PSF parameters
-                kernel_str += str(self.get_psf(id)) + '\n\n'
-        return kernel_str
+        def get(idval):
+            istr = self.get_source(idval)
+            return f"Model: {idval}\n{istr}"
 
-    def _get_show_psf(self, id: Optional[IdType] = None) -> str:
-        psf_str = ''
-        ids = self.list_data_ids()
-        if id is not None:
-            ids = [self._fix_id(id)]
-        for id in ids:
-            if id in self._psf.keys():
-                psf_str += 'PSF Model: %s\n' % id
-                # Show the PSF dataset or PSF model
-                psf_str += str(self.get_psf(id).kernel) + '\n\n'
-        return psf_str
+        return self._get_show_helper(check, get, id)
+
+    def _get_show_kernel(self, id: IdType | None = None) -> str:
+
+        psf_ids = self._psf.keys()
+        def check(idval):
+            return idval in psf_ids
+
+        def get(idval):
+            istr = self.get_psf(idval)
+            return f"PSF Kernel: {idval}\n{istr}"
+
+        return self._get_show_helper(check, get, id)
+
+    def _get_show_psf(self, id: IdType | None = None) -> str:
+
+        psf_ids = self._psf.keys()
+        def check(idval):
+            return idval in psf_ids
+
+        def get(idval):
+            istr = self.get_psf(idval).kernel
+            return f"PSF Model: {idval}\n{istr}"
+
+        return self._get_show_helper(check, get, id)
 
     def _get_show_method(self) -> str:
-        return ('Optimization Method: %s\n%s\n' %
-                (type(self._current_method).__name__,
-                 str(self._current_method)))
+        n1 = type(self._current_method).__name__
+        n2 = self._current_method
+        return f'Optimization Method: {n1}\n{n2}\n'
 
     def _get_show_stat(self) -> str:
-        return ('Statistic: %s\n%s\n' %
-                (type(self._current_stat).__name__,
-                 str(self._current_stat)))
+        n1 = type(self._current_stat).__name__
+        n2 = self._current_stat
+        return f'Statistic: {n1}\n{n2}\n'
 
     def _get_show_fit(self) -> str:
         if self._fit_results is None:
@@ -1547,7 +1600,7 @@ class Session(NoNewAttributesAfterInit):
         send_to_pager(txt, outfile, clobber)
 
     def show_data(self,
-                  id: Optional[IdType] = None,
+                  id: IdType | None = None,
                   outfile=None, clobber=False) -> None:
         """Summarize the available data sets.
 
@@ -1585,7 +1638,7 @@ class Session(NoNewAttributesAfterInit):
         send_to_pager(txt, outfile, clobber)
 
     def show_filter(self,
-                    id: Optional[IdType] = None,
+                    id: IdType | None = None,
                     outfile=None, clobber=False) -> None:
         """Show any filters applied to a data set.
 
@@ -1626,7 +1679,7 @@ class Session(NoNewAttributesAfterInit):
         send_to_pager(txt, outfile, clobber)
 
     def show_model(self,
-                   id: Optional[IdType] = None,
+                   id: IdType | None = None,
                    outfile=None, clobber=False) -> None:
         """Display the model expression used to fit a data set.
 
@@ -1670,7 +1723,7 @@ class Session(NoNewAttributesAfterInit):
         send_to_pager(txt, outfile, clobber)
 
     def show_source(self,
-                    id: Optional[IdType] = None,
+                    id: IdType | None = None,
                     outfile=None, clobber=False) -> None:
         """Display the source model expression for a data set.
 
@@ -1714,7 +1767,7 @@ class Session(NoNewAttributesAfterInit):
     # DOC-TODO: how and where to describe the PSF/kernel difference
     # as the Notes section below is inadequate
     def show_kernel(self,
-                    id: Optional[IdType] = None,
+                    id: IdType | None = None,
                     outfile=None, clobber=False) -> None:
         """Display any kernel applied to a data set.
 
@@ -1771,7 +1824,7 @@ class Session(NoNewAttributesAfterInit):
     # DOC-TODO: how and where to describe the PSF/kernel difference
     # as the Notes section below is inadequate
     def show_psf(self,
-                 id: Optional[IdType] = None,
+                 id: IdType | None = None,
                  outfile=None, clobber=False) -> None:
         """Display any PSF model applied to a data set.
 
@@ -1925,7 +1978,7 @@ class Session(NoNewAttributesAfterInit):
         send_to_pager(txt, outfile, clobber)
 
     def show_all(self,
-                 id: Optional[IdType] = None,
+                 id: IdType | None = None,
                  outfile=None, clobber=False) -> None:
         """Report the current state of the Sherpa session.
 
@@ -2034,10 +2087,7 @@ class Session(NoNewAttributesAfterInit):
 
         """
         funcs_list = self.get_functions()
-        funcs = ''
-        for func in funcs_list:
-            funcs += '%s\n' % func
-
+        funcs = '\n'.join(funcs_list) + '\n'
         send_to_pager(funcs, outfile, clobber)
 
     ###########################################################################
@@ -2052,7 +2102,7 @@ class Session(NoNewAttributesAfterInit):
         """
         return (_is_integer(id) or _is_str(id))
 
-    def _fix_id(self, id: Optional[IdType]) -> IdType:
+    def _fix_id(self, id: IdType | None) -> IdType:
         """Validate the dataset id.
 
         The identifier can be any string or integer except for the
@@ -2104,6 +2154,31 @@ class Session(NoNewAttributesAfterInit):
 
         return id
 
+    def _get_idlist(self,
+                    idvals: IdType | IdTypes | None
+                    ) -> list[IdType]:
+        """Return a list of identifiers.
+
+        The return list must contain at least one element, but there
+        is no check that the element is valid (i.e. has
+        data/model/....), or not repeated.
+
+        """
+
+        # What is the best way to ensure that we convert
+        # - "foo" to ["foo"]
+        # - 1 to [1]
+        # - ["foo", 2] is not changed.
+        #
+        if not isinstance(idvals, str) and isinstance(idvals, Iterable):
+            out = [self._fix_id(idval) for idval in idvals]
+            if len(out) == 0:
+                raise ArgumentErr("id list is empty")
+
+            return out
+
+        return [self._fix_id(idvals)]
+
     def _get_plottype(self, plottype: str) -> str:
         """Return the name to refer to a given plot type.
 
@@ -2146,7 +2221,7 @@ class Session(NoNewAttributesAfterInit):
                 "'%s' should be used instead", plottype, answer)
         return answer
 
-    def _check_plottype(self, plottype: IdType) -> bool:
+    def _check_plottype(self, plottype: str) -> bool:
         """Is this a valid plot type (including aliases)?"""
 
         return plottype in self._plot_types or \
@@ -2161,7 +2236,7 @@ class Session(NoNewAttributesAfterInit):
         allowed = list(self._contour_types)
         raise PlotErr("wrongtype", plottype, str(allowed))
 
-    def _check_contourtype(self, plottype: IdType) -> bool:
+    def _check_contourtype(self, plottype: str) -> bool:
         """Is this a valid contour type?"""
 
         return plottype in self._contour_types
@@ -2170,7 +2245,7 @@ class Session(NoNewAttributesAfterInit):
     # values.
     #
     def _get_item(self,
-                  id: Optional[IdType],
+                  id: IdType | None,
                   itemdict: dict[IdType, T],
                   itemdesc: str,
                   errdesc: str
@@ -2182,7 +2257,7 @@ class Session(NoNewAttributesAfterInit):
         return item
 
     def _set_item(self,
-                  id: Optional[IdType],
+                  id: IdType | None,
                   item: T,
                   itemdict: dict[IdType, T],
                   itemtype,
@@ -2309,7 +2384,7 @@ class Session(NoNewAttributesAfterInit):
         return meth
 
     def get_method(self,
-                   name: Optional[str] = None
+                   name: str | None = None
                    ) -> OptMethod:
         """Return an optimization method.
 
@@ -2401,7 +2476,7 @@ class Session(NoNewAttributesAfterInit):
     # relevant documentation has been updated.
     #
     def set_method(self,
-                   meth: Union[OptMethod, str]
+                   meth: OptMethod | str
                    ) -> None:
         """Set the optimization method.
 
@@ -2436,14 +2511,14 @@ class Session(NoNewAttributesAfterInit):
            The Levenberg-Marquardt method is an interface to the
            MINPACK subroutine lmdif to find the local minimum of
            nonlinear least squares functions of several variables by a
-           modification of the Levenberg-Marquardt algorithm [1].
+           modification of the Levenberg-Marquardt algorithm [1]_.
 
         ``moncar``
-           The implementation of the moncar method is based on [2].
+           The implementation of the moncar method is based on [2]_.
 
         ``neldermead``
            The implementation of the Nelder Mead Simplex direct search
-           is based on [3].
+           is based on [3]_.
 
         ``simplex``
            This is another name for ``neldermead``.
@@ -2451,17 +2526,17 @@ class Session(NoNewAttributesAfterInit):
         References
         ----------
 
-        1. J.J. More, "The Levenberg Marquardt algorithm:
+        .. [1] J.J. More, "The Levenberg Marquardt algorithm:
            implementation and theory," in Lecture Notes in Mathematics
            630: Numerical Analysis, G.A. Watson (Ed.), Springer-Verlag:
            Berlin, 1978, pp.105-116.
 
-        2. Storn, R. and Price, K. "Differential Evolution: A
+        .. [2] Storn, R. and Price, K. "Differential Evolution: A
            Simple and Efficient Adaptive Scheme for Global Optimization
            over Continuous Spaces." J. Global Optimization 11, 341-359,
            1997.
 
-        3. Jeffrey C. Lagarias, James A. Reeds, Margaret H. Wright,
+        .. [3] Jeffrey C. Lagarias, James A. Reeds, Margaret H. Wright,
            Paul E. Wright "Convergence Properties of the Nelder-Mead
            Simplex Algorithm in Low Dimensions", SIAM Journal on
            Optimization,Vol. 9, No. 1 (1998), pages 112-147.
@@ -2501,7 +2576,7 @@ class Session(NoNewAttributesAfterInit):
             raise ArgumentErr('badopt', optname, self.get_method_name())
 
     def get_method_opt(self,
-                       optname: Optional[str] = None
+                       optname: str | None = None
                        ) -> Any:
         """Return one or all of the options for the current optimization
         method.
@@ -2607,7 +2682,7 @@ class Session(NoNewAttributesAfterInit):
         return self._current_itermethod['name']
 
     def get_iter_method_opt(self,
-                            optname: Optional[str] = None
+                            optname: str | None = None
                             ) -> Any:
         """Return one or all options for the iterative-fitting scheme.
 
@@ -2729,7 +2804,7 @@ class Session(NoNewAttributesAfterInit):
 
         This is a chi-square statistic where the variance is computed
         from model amplitudes derived in the previous iteration of the
-        fit. This 'Iterative Weighting' ([1]) attempts to remove
+        fit. This 'Iterative Weighting' ([1]_) attempts to remove
         biased estimates of model parameters.
 
         The variance in bin i is estimated to be::
@@ -2760,7 +2835,7 @@ class Session(NoNewAttributesAfterInit):
         References
         ----------
 
-        1. `"Multiparameter linear least-squares fitting to Poisson
+        .. [1] `"Multiparameter linear least-squares fitting to Poisson
            data one count at a time", Wheaton et al. 1995, ApJ 438, 322
            <https://adsabs.harvard.edu/abs/1995ApJ...438..322W>`_
 
@@ -2885,7 +2960,9 @@ class Session(NoNewAttributesAfterInit):
          'chi2modvar',
          'chi2xspecvar',
          'cstat',
+         'cstatnegativepenalty',
          'leastsq',
+         'userstat',
          'wstat']
 
         """
@@ -2900,7 +2977,7 @@ class Session(NoNewAttributesAfterInit):
         return stat
 
     def get_stat(self,
-                 name: Optional[str] = None
+                 name: str | None = None
                  ) -> Stat:
         """Return the fit statisic.
 
@@ -2952,6 +3029,10 @@ class Session(NoNewAttributesAfterInit):
     def get_stat_name(self) -> str:
         """Return the name of the current fit statistic.
 
+        .. versionchanged:: 4.17.1
+           User statistics now return their name, in lower-case,
+           rather than the string "userstat".
+
         Returns
         -------
         name : str
@@ -2974,16 +3055,19 @@ class Session(NoNewAttributesAfterInit):
         'cash'
 
         """
-        return type(self.get_stat()).__name__.lower()
+        return self.get_stat().name.lower()
 
     def set_stat(self,
-                 stat: Union[str, Stat]
+                 stat: str | Stat
                  ) -> None:
         """Set the statistical method.
 
         Changes the method used to evaluate the fit statistic, that is
         the numerical measure that determines how closely the model
         represents the data.
+
+        .. versionchanged:: 4.18.0
+           The cstatnegativepenalty statistic has been added.
 
         Parameters
         ----------
@@ -3009,7 +3093,7 @@ class Session(NoNewAttributesAfterInit):
         The available statistics include:
 
         cash
-           A maximum likelihood function [1].
+           A maximum likelihood function [1]_.
 
         chi2
            Chi-squared statistic using the supplied error values.
@@ -3023,7 +3107,7 @@ class Session(NoNewAttributesAfterInit):
            the error for that bin is 0.
 
         chi2gehrels
-           Chi-squared with gehrels method [2]. This is the default method.
+           Chi-squared with gehrels method [2]_. This is the default method.
 
         chi2modvar
            Chi-squared with model amplitude variance.
@@ -3039,14 +3123,21 @@ class Session(NoNewAttributesAfterInit):
 
         cstat
            A maximum likelihood function (the XSPEC implementation of
-           the Cash function) [3]. This does *not* include support
+           the Cash function) [3]_. This does *not* include support
            for including the background.
+
+        cstatnegativepenalty
+           The cstat statistic penalizes models that predict negative
+           values with a constant term. This can cause the optimiser
+           problems, potentially leading to the fit getting stuck.
+           This statistic applies a variable penalty, which may allow
+           the optimiser to move the search back into a valid space.
 
         wstat
            A maximum likelihood function which includes the background
            data as part of the fit (i.e. for when it is not being
            explicitly modelled) (the XSPEC implementation of the Cash
-           function) [3].
+           function) [3]_.
 
         leastsq
            The least-squares statisic (the error is not used in this
@@ -3055,16 +3146,16 @@ class Session(NoNewAttributesAfterInit):
         References
         ----------
 
-        1. `Cash, W. "Parameter estimation in astronomy through
+        .. [1] `Cash, W. "Parameter estimation in astronomy through
            application of the likelihood ratio", ApJ, vol 228,
            p. 939-947 (1979).
            <https://adsabs.harvard.edu/abs/1979ApJ...228..939C>`_
 
-        2. `Gehrels, N. "Confidence limits for small numbers of
+        .. [2] `Gehrels, N. "Confidence limits for small numbers of
            events in astrophysical data", ApJ, vol 303, p. 336-346 (1986).
            <https://adsabs.harvard.edu/abs/1986ApJ...303..336G>`_
 
-        3. https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSappendixStatistics.html
+        .. [3] https://heasarc.gsfc.nasa.gov/xanadu/xspec/manual/XSappendixStatistics.html
 
         Examples
         --------
@@ -3118,7 +3209,7 @@ class Session(NoNewAttributesAfterInit):
         keys.sort(key=str)  # always sort by string value.
         return keys
 
-    def get_data(self, id: Optional[IdType] = None) -> Data:
+    def get_data(self, id: IdType | None = None) -> Data:
         """Return the data set by identifier.
 
         The object returned by the call can be used to query and
@@ -3165,7 +3256,7 @@ class Session(NoNewAttributesAfterInit):
         """
         return self._get_item(id, self._data, 'data set', 'has not been set')
 
-    def _get_data(self, id: Optional[IdType]) -> Optional[Data]:
+    def _get_data(self, id: IdType | None) -> Data | None:
         """Return a data set or None.
 
         The same as get_data except that it returns None if the
@@ -3654,14 +3745,13 @@ class Session(NoNewAttributesAfterInit):
         """
         if val is None:
             val, id = id, val
-        err = None
 
         d = self.get_data(id)
         set_error(d, "syserror", val, fractional=fractional)
 
     # DOC-NOTE: also in sherpa.astro.utils
     def get_staterror(self,
-                      id: Optional[IdType] = None,
+                      id: IdType | None = None,
                       filter=False):
         """Return the statistical error on the dependent axis of a data set.
 
@@ -3742,7 +3832,7 @@ class Session(NoNewAttributesAfterInit):
 
     # DOC-NOTE: also in sherpa.astro.utils
     def get_syserror(self,
-                     id: Optional[IdType] = None,
+                     id: IdType | None = None,
                      filter=False):
         """Return the systematic error on the dependent axis of a data set.
 
@@ -3815,7 +3905,7 @@ class Session(NoNewAttributesAfterInit):
 
     # DOC-NOTE: also in sherpa.astro.utils
     def get_error(self,
-                  id: Optional[IdType] = None,
+                  id: IdType | None = None,
                   filter=False):
         """Return the errors on the dependent axis of a data set.
 
@@ -3887,7 +3977,7 @@ class Session(NoNewAttributesAfterInit):
     # DOC-NOTE: also in sherpa.astro.utils
     # DOC-NOTE: shouldn't this expose a filter parameter?
     def get_indep(self,
-                  id: Optional[IdType] = None):
+                  id: IdType | None = None):
         """Return the independent axes of a data set.
 
         This function returns the coordinates of each point, or pixel,
@@ -3939,7 +4029,7 @@ class Session(NoNewAttributesAfterInit):
 
     # DOC-NOTE: also in sherpa.astro.utils
     def get_dep(self,
-                id: Optional[IdType] = None,
+                id: IdType | None = None,
                 filter=False):
         """Return the dependent axis of a data set.
 
@@ -4001,7 +4091,7 @@ class Session(NoNewAttributesAfterInit):
         return self.get_data(id).get_y(filter)
 
     def get_dims(self,
-                 id: Optional[IdType] = None,
+                 id: IdType | None = None,
                  filter=False):
         """Return the dimensions of the data set.
 
@@ -4044,9 +4134,9 @@ class Session(NoNewAttributesAfterInit):
     # DOC-NOTE: should there be a version in sherpa.astro.utils with a bkg_id
     # parameter?
     def get_filter(self,
-                   id: Optional[IdType] = None,
-                   format: Optional[str] = None,
-                   delim: Optional[str] = None
+                   id: IdType | None = None,
+                   format: str | None = None,
+                   delim: str | None = None
                    ) -> str:
         """Return the filter expression for a data set.
 
@@ -4212,12 +4302,12 @@ class Session(NoNewAttributesAfterInit):
 
         """
         data = self.get_data(fromid)
-        data = copy.deepcopy(data)
+        data = deepcopy(data)
         self.set_data(toid, data)
 
     # DOC-TODO: this does not delete the source expression;
     # is this intended or a bug?
-    def delete_data(self, id: Optional[IdType] = None) -> None:
+    def delete_data(self, id: IdType | None = None) -> None:
         """Delete a data set by identifier.
 
         The data set, and any associated structures - such as the ARF
@@ -4258,7 +4348,7 @@ class Session(NoNewAttributesAfterInit):
 
     # DOC-NOTE: also in sherpa.astro.utils
     def dataspace1d(self, start, stop, step=1, numbins=None,
-                    id: Optional[IdType] = None,
+                    id: IdType | None = None,
                     dstype=sherpa.data.Data1DInt
                     ) -> None:
         """Create the independent axis for a 1D data set.
@@ -4346,7 +4436,7 @@ class Session(NoNewAttributesAfterInit):
 
     # DOC-NOTE: also in sherpa.astro.utils
     def dataspace2d(self, dims,
-                    id: Optional[IdType] = None,
+                    id: IdType | None = None,
                     dstype=sherpa.data.Data2D
                     ) -> None:
         """Create the independent axis for a 2D data set.
@@ -4400,7 +4490,7 @@ class Session(NoNewAttributesAfterInit):
         self.set_data(id, dataset)
 
     def fake(self,
-             id: Optional[IdType] = None,
+             id: IdType | None = None,
              method=sherpa.utils.poisson_noise
              ) -> None:
         """Simulate a data set.
@@ -4416,9 +4506,13 @@ class Session(NoNewAttributesAfterInit):
            The identifier for the data set to use. If not given then
            the default identifier is used, as returned by
            `get_default_id`.
-        method : func
-           The function used to create a random realisation of
-           a data set.
+        method : callable or None, optional
+           If None (the default) then the data is simulated using the
+           `sherpa.utils.poisson_noise` routine. If set, it must be a
+           callable that takes an ndarray of the predicted values and
+           an optional rng argument that takes a NumPy random
+           generator, and returns an ndarray of the same size with the
+           simulated data.
 
         See Also
         --------
@@ -5594,15 +5688,15 @@ class Session(NoNewAttributesAfterInit):
                          linebreak=linebreak, format=format)
 
     def _notice_expr(self,
-                     expr: Optional[str] = None,
+                     expr: str | None = None,
                      **kwargs) -> None:
         ids = self.list_data_ids()
         for vals in sherpa.utils.parse_expr(expr):
             self.notice_id(ids, *vals, **kwargs)
 
     def _notice_expr_id(self,
-                        ids: Union[IdType, Sequence[IdType]],
-                        expr: Optional[str] = None,
+                        ids: IdType | IdTypes,
+                        expr: str | None = None,
                         **kwargs) -> None:
         for vals in sherpa.utils.parse_expr(expr):
             self.notice_id(ids, *vals, **kwargs)
@@ -5677,7 +5771,7 @@ class Session(NoNewAttributesAfterInit):
 
         The report of the change in the filter expression can be
         controlled with the `SherpaVerbosity` context manager, as
-        shown in the examples below.
+        shown in the examples.
 
         Examples
         --------
@@ -5734,7 +5828,8 @@ class Session(NoNewAttributesAfterInit):
 
         # TODO: do we still expect to get bytes here?
         if lo is not None and isinstance(lo, (str, np.bytes_)):
-            return self._notice_expr(lo, **kwargs)
+            self._notice_expr(lo, **kwargs)
+            return
 
         # Jump through the data sets in "order".
         #
@@ -5803,7 +5898,7 @@ class Session(NoNewAttributesAfterInit):
 
         The report of the change in the filter expression can be
         controlled with the `SherpaVerbosity` context manager, as
-        shown in the examples below.
+        shown in the examples.
 
         Examples
         --------
@@ -5855,7 +5950,7 @@ class Session(NoNewAttributesAfterInit):
     # worth creating a copy of the routine just for this.
     #
     def notice_id(self,
-                  ids: Union[IdType, Sequence[IdType]],
+                  ids: IdType | IdTypes,
                   lo=None, hi=None, **kwargs
                   ) -> None:
         """Include data from the fit for a data set.
@@ -5913,7 +6008,7 @@ class Session(NoNewAttributesAfterInit):
 
         The report of the change in the filter expression can be
         controlled with the `SherpaVerbosity` context manager, as
-        shown in the examples below.
+        shown in the examples.
 
         Examples
         --------
@@ -5957,7 +6052,8 @@ class Session(NoNewAttributesAfterInit):
 
         # TODO: do we still expect to get bytes here?
         if lo is not None and isinstance(lo, (str, np.bytes_)):
-            return self._notice_expr_id(idvals, lo, **kwargs)
+            self._notice_expr_id(idvals, lo, **kwargs)
+            return
 
         # Unlike notice() we do not sort the id list as this
         # was set by the user.
@@ -5969,7 +6065,7 @@ class Session(NoNewAttributesAfterInit):
     # worth creating a copy of the routine just for this.
     #
     def ignore_id(self,
-                  ids: Union[IdType, Sequence[IdType]],
+                  ids: IdType | IdTypes,
                   lo=None, hi=None, **kwargs
                   ) -> None:
         """Exclude data from the fit for a data set.
@@ -6127,6 +6223,13 @@ class Session(NoNewAttributesAfterInit):
     def _add_model_types(self, module,
                          baselist=(sherpa.models.ArithmeticModel,)
                          ) -> None:
+        """Add the models from the given module.
+
+        .. versionchanged:: 4.19.1
+           Models with `version_enabled` set to False are ignored.
+
+        """
+
         if not isinstance(baselist, tuple):
             baselist = (baselist,)
 
@@ -6138,6 +6241,14 @@ class Session(NoNewAttributesAfterInit):
                     break
             else:
                 continue
+
+            # Drop if version_enabled is defined and set to False,
+            # which indicates the model is unsupported (this is used
+            # by XSPEC models).
+            #
+            with suppress(AttributeError):
+                if not cls.version_enabled:
+                    continue
 
             name = name.lower()
             self._model_types[name] = ModelWrapper(self, cls)
@@ -6235,7 +6346,7 @@ class Session(NoNewAttributesAfterInit):
     # fails with AttributeError: 'Session' object attribute
     # '_model_autoassign_func' cannot be replaced with a non-callable attribute
     def set_model_autoassign_func(self,
-                                  func: Optional[Callable[[str, Model], None]] = None
+                                  func: Callable[[str, Model], None] | None = None
                                   ) -> None:
         """Set the method used to create model component identifiers.
 
@@ -6417,7 +6528,7 @@ class Session(NoNewAttributesAfterInit):
     def _get_model_component(self,
                              name: str,
                              require: Literal[False]
-                             ) -> Optional[Model]:
+                             ) -> Model | None:
         ...
 
     @overload
@@ -6427,7 +6538,10 @@ class Session(NoNewAttributesAfterInit):
                              ) -> Model:
         ...
 
-    def _get_model_component(self, name, require=False):
+    def _get_model_component(self,
+                             name: str,
+                             require: bool = False
+                             ) -> Model | None:
         """Access the model component by name.
 
         Parameters
@@ -6599,7 +6713,7 @@ class Session(NoNewAttributesAfterInit):
         return model
 
     def reset(self, model=None,
-              id: Optional[IdType] = None
+              id: IdType | None = None
               ) -> None:
         """Reset the model parameters to their default settings.
 
@@ -6717,8 +6831,8 @@ class Session(NoNewAttributesAfterInit):
             has_source = key in self._sources and mod in self._sources[key]
 
             if has_model or has_source:
-                warning(f"the model component '{mod.name}' is found in model {key}" +
-                        " and cannot be deleted")
+                warning("the model component '%s' is found in model %s"
+                        " and cannot be deleted", mod.name, key)
                 # restore the model component in use and return
                 self._model_components[name] = mod
                 return
@@ -6763,7 +6877,7 @@ class Session(NoNewAttributesAfterInit):
     # Return full model for fitting, plotting, etc.  Expects a corresponding
     # data set to be available.
     def _get_model_status(self,
-                          id: Optional[IdType] = None):
+                          id: IdType | None = None):
         id = self._fix_id(id)
         src = self._sources.get(id)
         mdl = self._models.get(id)
@@ -6781,7 +6895,7 @@ class Session(NoNewAttributesAfterInit):
         return (model, is_source)
 
     def _add_convolution_models(self,
-                                id: Optional[IdType],
+                                id: IdType | None,
                                 data, model, is_source):
         """Add in "hidden" components to the model expression.
 
@@ -6805,7 +6919,7 @@ class Session(NoNewAttributesAfterInit):
         return model
 
     def get_source(self,
-                   id: Optional[IdType] = None
+                   id: IdType | None = None
                    ) -> Model:
         """Return the source model expression for a data set.
 
@@ -6868,7 +6982,7 @@ class Session(NoNewAttributesAfterInit):
                               'set_source() or set_model()')
 
     def get_model(self,
-                  id: Optional[IdType] = None
+                  id: IdType | None = None
                   ) -> Model:
         """Return the model expression for a data set.
 
@@ -7172,7 +7286,7 @@ class Session(NoNewAttributesAfterInit):
     set_source = set_model
 
     def delete_model(self,
-                     id: Optional[IdType] = None
+                     id: IdType | None = None
                      ) -> None:
         """Delete the model expression for a data set.
 
@@ -7344,7 +7458,7 @@ class Session(NoNewAttributesAfterInit):
         names.extend(p.name for p in mdl.lpars)
         return names
 
-    def get_num_par(self, id: Optional[IdType] = None) -> int:
+    def get_num_par(self, id: IdType | None = None) -> int:
         """Return the number of parameters in a model expression.
 
         The `get_num_par` function returns the number of parameters,
@@ -7396,7 +7510,7 @@ class Session(NoNewAttributesAfterInit):
         mdl = self.get_source(id)
         return len(mdl.pars) + len(mdl.lpars)
 
-    def get_num_par_thawed(self, id: Optional[IdType] = None) -> int:
+    def get_num_par_thawed(self, id: IdType | None = None) -> int:
         """Return the number of thawed parameters in a model expression.
 
         The `get_num_par_thawed` function returns the number of
@@ -7448,7 +7562,7 @@ class Session(NoNewAttributesAfterInit):
         mdl = self.get_source(id)
         return len(mdl.thawedpars)
 
-    def get_num_par_frozen(self, id: Optional[IdType] = None) -> int:
+    def get_num_par_frozen(self, id: IdType | None = None) -> int:
         """Return the number of frozen parameters in a model expression.
 
         The `get_num_par_frozen` function returns the number of
@@ -7504,23 +7618,16 @@ class Session(NoNewAttributesAfterInit):
     #
 
     def _read_user_model(self, filename, ncols=2, colkeys=None,
-                         dstype=sherpa.data.Data1D, sep=' ', comment='#'):
-        x = None
-        y = None
-        try:
-            data = self.unpack_data(filename, ncols, colkeys,
-                                    dstype, sep, comment)
-            x = data.get_x()
-            y = data.get_y()
+                         sep=' ', comment='#'):
+        cols = sherpa.io.get_ascii_data(filename, ncols=ncols, colkeys=colkeys,
+                                         sep=sep, comment=comment)[1]
 
-        except TypeError:
-            # we have to check for the case of a *single* column in the file
-            # extract the single array from the read and bypass the dataset
-            y = sherpa.io.get_ascii_data(filename, ncols=1, colkeys=colkeys,
-                                         sep=sep, dstype=dstype,
-                                         comment=comment)[1].pop()
+        if len(cols) == 0:
+               raise IOErr(f"No column data found in {filename}")
+        elif len(cols) == 1:
+                return (None, cols[0])
+        return (cols[0], cols[1])
 
-        return (x, y)
 
     # DOC-TODO: I am not sure I have the data format correct.
     # DOC-TODO: description of template interpolation needs a lot of work.
@@ -7663,9 +7770,9 @@ class Session(NoNewAttributesAfterInit):
         """
         add_interpolator(name, interpolator_class, **kwargs)
 
-    def load_table_model(self, modelname, filename, ncols=2, colkeys=None,
-                         dstype=sherpa.data.Data1D, sep=' ', comment='#',
-                         method=sherpa.utils.linear_interp):
+    def load_table_model(self, modelname, filename,
+                         method=sherpa.utils.linear_interp,
+                         *args, **kwargs):
         """Load ASCII tabular data and use it as a model component.
 
         A table model is defined on a grid of points which is
@@ -7687,9 +7794,6 @@ class Session(NoNewAttributesAfterInit):
            ``None``, which uses the first ``ncols`` columns in the file.
            The default column names are col followed by the column number,
            so ``col1`` for the first column.
-        dstype : data class to use, optional
-           What type of data is to be used. Supported values include
-           `Data1D` (the default) and `Data1DInt`.
         sep : str, optional
            The separator character for columns. The default is ``' '``.
         comment : str, optional
@@ -7746,14 +7850,22 @@ class Session(NoNewAttributesAfterInit):
         >>> set_par(filt.ampl, 1e3, min=1, max=1e6)
 
         """
+        # Implementation note: the *args and **kwargs are
+        # passed to _read_user_model where the default values are set.
+        # The reason to not define all parameters here is that
+        # sherpa.astro.ui.load_user_model can't work with these defaults
+        # (because they are applicable to ASCII, but not to fits files) and we
+        # want to call this method here from the astro.Session child class.
 
-        x, y = self._read_user_model(filename, ncols, colkeys,
-                                     dstype, sep, comment)
+        x, y = self._read_user_model(filename, *args, **kwargs)
 
-        tablemodel = TableModel(modelname)
-        tablemodel.method = method
+        if x is None:
+            tablemodel = FixedTableModel(name=modelname, y=y)
+        else:
+            tablemodel = InterpolatedTableModel1D(name=modelname,
+            x=x, y=y)
+            tablemodel.method = method
         tablemodel.filename = filename
-        tablemodel.load(x, y)
         self._tbl_models.append(tablemodel)
         self._add_model_component(tablemodel)
 
@@ -7761,8 +7873,7 @@ class Session(NoNewAttributesAfterInit):
     # DOC-TODO: how is the _y value used if set
     # @loggable()
     def load_user_model(self, func, modelname, filename=None, ncols=2,
-                        colkeys=None, dstype=sherpa.data.Data1D,
-                        sep=' ', comment='#'):
+                        colkeys=None, sep=' ', comment='#'):
         """Create a user-defined model.
 
         Assign a name to a function; this name can then be used as any
@@ -7788,10 +7899,6 @@ class Session(NoNewAttributesAfterInit):
         colkeys : array of str, optional
            An array of the column name to read in. The default is
            ``None``.
-        dstype : data class to use, optional
-           What type of data is to be used. Supported values include
-           `Data1D` (the default), `Data1DInt`, `Data2D`, and
-           `Data2DInt`.
         sep : str, optional
            The separator character. The default is ``' '``.
         comment : str, optional
@@ -7859,7 +7966,7 @@ class Session(NoNewAttributesAfterInit):
         usermodel._file = filename
         if filename is not None:
             _, usermodel._y = self._read_user_model(filename, ncols, colkeys,
-                                                    dstype, sep, comment)
+                                                    sep, comment)
         self._add_model_component(usermodel)
 
     # @loggable()
@@ -7996,7 +8103,7 @@ class Session(NoNewAttributesAfterInit):
         ----------
         statname : str
            The name to use for the new statistic when calling
-           `set_stat`.
+           `set_stat` (this value is converted to lower case).
         calc_stat_func : func
            The function that calculates the statistic.
         calc_err_func : func, optional
@@ -8043,6 +8150,11 @@ class Session(NoNewAttributesAfterInit):
             >>> set_stat("qstat")
 
         """
+
+        lname = statname.lower()
+        if lname in _builtin_symbols_:
+            raise IdentifierErr('badidnative', statname)
+
         userstat = UserStat(calc_stat_func, calc_err_func, statname)
         if priors:
             assert False
@@ -8052,7 +8164,14 @@ class Session(NoNewAttributesAfterInit):
             kwargs = dict(pars)
             userstat = sherpa.logposterior.Prior(calc_stat_func, priors, kwargs)
 
+        # Ideally we would not add this to the global symbol table,
+        # but existing code may rely on this behaviour.
+        #
         _assign_obj_to_main(statname, userstat)
+
+        # Add to the statistics.
+        #
+        self._stats[lname] = userstat
 
     # Back-compatibility
     # set_source = set_model
@@ -8350,7 +8469,7 @@ class Session(NoNewAttributesAfterInit):
             except NotImplementedError:
                 pass
 
-    def get_psf(self, id: Optional[IdType] = None):
+    def get_psf(self, id: IdType | None = None):
         """Return the PSF model defined for a data set.
 
         Return the parameter settings for the PSF model assigned to
@@ -8392,7 +8511,7 @@ class Session(NoNewAttributesAfterInit):
         """
         return self._get_item(id, self._psf, 'psf model', 'has not been set')
 
-    def delete_psf(self, id: Optional[IdType] = None) -> None:
+    def delete_psf(self, id: IdType | None = None) -> None:
         """Delete the PSF model for a data set.
 
         Remove the PSF convolution applied to a source model.
@@ -8442,7 +8561,7 @@ class Session(NoNewAttributesAfterInit):
         keys = list(self._psf.keys())
         return sorted(keys, key=str)
 
-    def _add_psf(self, id: Optional[IdType], data, model):
+    def _add_psf(self, id: IdType | None, data, model):
         idval = self._fix_id(id)
         psf = self._psf.get(idval, None)
 
@@ -8455,16 +8574,17 @@ class Session(NoNewAttributesAfterInit):
     # Parameters
     #
 
-    def _check_par(self, par, argname='par'):
+    def _check_par(self,
+                   par: str | Parameter,
+                   argname: str = 'par'
+                   ) -> Parameter:
         if _is_str(par):
             par = self._eval_model_expression(par, 'parameter')
-        _check_type(par, sherpa.models.Parameter, argname,
+        _check_type(par, Parameter, argname,
                     'a parameter object or parameter expression string')
         return par
 
-    # DOC-NOTE: I have not documented that par can be an actual parameter
-    # since in that case get_par(x) === x, so seems somewhat pointless!
-    def get_par(self, par):
+    def get_par(self, par: str | Parameter) -> Parameter:
         """Return a parameter of a model component.
 
         Parameters
@@ -8503,10 +8623,13 @@ class Session(NoNewAttributesAfterInit):
         """
         return self._check_par(par)
 
-    # DOC-NOTE: I have not documented that par can be an actual parameter
-    # since you can just change the values directly then (although
-    # may have to car about order of operations)
-    def set_par(self, par, val=None, min=None, max=None, frozen=None):
+    def set_par(self,
+                par: str | Parameter,
+                val: float | None = None,
+                min: float | None = None,
+                max: float | None = None,
+                frozen: bool | None = None
+                ) -> None:
         """Set the value, limits, or behavior of a model parameter.
 
         Parameters
@@ -8566,7 +8689,7 @@ class Session(NoNewAttributesAfterInit):
         """
         self._check_par(par).set(val, min, max, frozen)
 
-    def freeze(self, *args):
+    def freeze(self, *args) -> None:
         """Fix model parameters so they are not changed by a fit.
 
         The arguments can be parameters or models, in which case all
@@ -8624,7 +8747,7 @@ class Session(NoNewAttributesAfterInit):
                 raise ArgumentTypeErr('badarg', 'par',
                                       'a parameter or model object or expression string') from exc
 
-    def thaw(self, *args):
+    def thaw(self, *args) -> None:
         """Allow model parameters to be varied during a fit.
 
         The arguments can be parameters or models, in which case all
@@ -8687,7 +8810,7 @@ class Session(NoNewAttributesAfterInit):
                 raise ArgumentTypeErr('badarg', 'par',
                                       'a parameter or model object or expression string') from exc
 
-    def link(self, par, val):
+    def link(self, par: str | Parameter, val) -> None:
         """Link a parameter to a value.
 
         A parameter can be linked to another parameter value, or
@@ -8760,7 +8883,7 @@ class Session(NoNewAttributesAfterInit):
             val = self._eval_model_expression(val, 'parameter link')
         par.link = val
 
-    def unlink(self, par):
+    def unlink(self, par: str | Parameter) -> None:
         """Unlink a parameter value.
 
         Remove any parameter link - created by `link` - for the
@@ -8794,8 +8917,8 @@ class Session(NoNewAttributesAfterInit):
     ###########################################################################
 
     def _get_fit_ids(self,
-                     id: Optional[IdType],
-                     otherids: Optional[Sequence[IdType]] = None
+                     id: IdType | None,
+                     otherids: IdTypes | None = None
                      ) -> list[IdType]:
         """Return the identifiers that will be used for a fit.
 
@@ -8836,7 +8959,8 @@ class Session(NoNewAttributesAfterInit):
 
     def _get_fit_obj(self,
                      store: Sequence[FitStore],
-                     estmethod, numcores=1
+                     estmethod: EstMethod | None,
+                     numcores: int = 1
                      ) -> tuple[tuple[IdType, ...], Fit]:
         """Create the fit object given the data and models.
 
@@ -8874,7 +8998,7 @@ class Session(NoNewAttributesAfterInit):
 
         # Data and DataSimulFit do not have a common base class.
         #
-        d: Union[Data, DataSimulFit]
+        d: Data | DataSimulFit
         if len(store) == 1:
             d = store[0].data
             m = store[0].model
@@ -8894,12 +9018,14 @@ class Session(NoNewAttributesAfterInit):
             if idval not in idvals:
                 idvals.append(idval)
 
-        return tuple(idvals), Fit(d, m, self._current_stat, self._current_method,
-                                  estmethod, self._current_itermethod)
+        return tuple(idvals), Fit(d, m, stat=self._current_stat,
+                                  method=self._current_method,
+                                  estmethod=estmethod,
+                                  itermethod_opts=self._current_itermethod)
 
     def _prepare_fit(self,
-                     id: Optional[IdType],
-                     otherids: Sequence[IdType] = ()
+                     id: IdType | None,
+                     otherids: IdTypes = ()
                      ) -> list[FitStore]:
         """Ensure we have all the requested ids, datasets, and models.
 
@@ -8951,9 +9077,10 @@ class Session(NoNewAttributesAfterInit):
         return out
 
     def _get_fit(self,
-                 id: Optional[IdType],
-                 otherids: Sequence[IdType] = (),
-                 estmethod=None, numcores=1
+                 id: IdType | None,
+                 otherids: IdTypes = (),
+                 estmethod: EstMethod | None = None,
+                 numcores: int = 1
                  ) -> tuple[tuple[IdType, ...], Fit]:
         """Create the fit object for the given identifiers.
 
@@ -9427,7 +9554,7 @@ class Session(NoNewAttributesAfterInit):
             warning('No guess found for %s', self.get_model(idval).name)
 
     def calc_stat(self,
-                  id: Optional[IdType] = None,
+                  id: IdType | None = None,
                   *otherids: IdType):
         """Calculate the fit statistic for a data set.
 
@@ -9486,7 +9613,7 @@ class Session(NoNewAttributesAfterInit):
         return f.calc_stat()
 
     def calc_chisqr(self,
-                    id: Optional[IdType] = None,
+                    id: IdType | None = None,
                     *otherids: IdType):
         """Calculate the per-bin chi-squared statistic.
 
@@ -9548,7 +9675,7 @@ class Session(NoNewAttributesAfterInit):
 
     # also in sherpa.astro.utils
     def fit(self,
-            id: Optional[IdType] = None,
+            id: IdType | None = None,
             *otherids: IdType,
             **kwargs
             ) -> None:
@@ -9562,6 +9689,10 @@ class Session(NoNewAttributesAfterInit):
         be added using `set_iter_method` to try and improve the
         fit. The final fit results are displayed to the screen and can
         be retrieved with `get_fit_results`.
+
+        .. versionchanged:: 4.17.1
+           The parameter ``record_steps`` was added to keep parameter
+           values of each iteration with the fit results.
 
         .. versionchanged:: 4.17.0
            The outfile parameter can now be sent a Path object or a
@@ -9582,6 +9713,11 @@ class Session(NoNewAttributesAfterInit):
            overwritten (``True``) or if it raises an exception
            (``False``, the default setting). This is only used if
            `outfile` is set to a string or Path object.
+        record_steps : bool, optional
+            If `True`, then the parameter values and statistic value
+            are recorded at each iteration in an array in the
+            `~sherpa.fit.FitResults` object that you can obtain with
+            `get_fit_results`.
 
         Raises
         ------
@@ -9611,6 +9747,9 @@ class Session(NoNewAttributesAfterInit):
         If outfile is sent a file handle then it is not closed by this
         routine.
 
+        The screen output from the fit can be controlled with the
+        `SherpaVerbosity` context manager, as shown in the examples.
+
         Examples
         --------
 
@@ -9628,6 +9767,17 @@ class Session(NoNewAttributesAfterInit):
 
         >>> fit(1, 2, 3)
 
+        Fit the dataset 'jet' and keep the values for each parameter
+        in every optimization step (this example assumes that the
+        model for the data set 'jet' has a parameter called
+        'const1d.c0'):
+
+        >>> fit('jet', record_steps=True)
+        >>> fres = get_fit_results()
+        >>> for row in fres.record_steps:
+        ...     print(f"{row['nfev']} {row['statistic']:8.6e} {row['const1d.c0']:6.4f}")
+        [... output here ...]
+
         Fit data set 'jet' and write the fit results to the text file
         'jet.fit', over-writing it if it already exists:
 
@@ -9641,6 +9791,16 @@ class Session(NoNewAttributesAfterInit):
         >>> out = StringIO()
         >>> fit(outfile=out)
         >>> txt = out.getvalue()
+
+        The messages from `fit` use the standard Sherpa logging
+        infrastructure, and so can be ignored by using
+        `SherpaVerbosity`:
+
+        >>> from sherpa.utils.logging import SherpaVerbosity
+        >>> with SherpaVerbosity("WARN"):
+        ...     fit()
+        ...
+        >>> fres = get_fit_results()
 
         """
         ids, f = self._get_fit(id, otherids)
@@ -9761,12 +9921,19 @@ class Session(NoNewAttributesAfterInit):
         return self._pvalue_results
 
     # DOC-TODO: improve discussion of how the simulations are done.
+    #
+    # For now do not try to support multiple identifiers.
+    #
     def plot_pvalue(self, null_model, alt_model, conv_model=None,
                     id: IdType = 1,
-                    otherids: Sequence[IdType] = (),
-                    num=500, bins=25, numcores=None,
-                    replot=False, overplot=False, clearwindow=True,
-                    **kwargs):
+                    otherids: IdTypes = (),
+                    num: int = 500,
+                    bins: int = 25,
+                    numcores: int | None = None,
+                    replot: bool = False,
+                    overplot: bool = False,
+                    clearwindow: bool = True,
+                    **kwargs) -> None:
         """Compute and plot a histogram of likelihood ratios by simulating data.
 
         Compare the likelihood of the null model to an alternative model
@@ -9867,15 +10034,22 @@ class Session(NoNewAttributesAfterInit):
         lrplot = self.get_pvalue_plot(null_model=null_model, alt_model=alt_model,
                                       conv_model=conv_model, id=id, otherids=otherids,
                                       num=num, bins=bins, numcores=numcores,
-                                      recalc=not replot)
+                                      recalc=not replot, copy=False)
         self._plot(lrplot, overplot=overplot, clearwindow=clearwindow,
                    **kwargs)
 
-    def get_pvalue_plot(self, null_model=None, alt_model=None, conv_model=None,
+    def get_pvalue_plot(self,
+                        null_model=None,
+                        alt_model=None,
+                        conv_model=None,
                         id: IdType = 1,
-                        otherids: Sequence[IdType] = (),
-                        num=500, bins=25, numcores=None,
-                        recalc=False):
+                        otherids: IdTypes = (),
+                        num: int = 500,
+                        bins: int = 25,
+                        numcores: int | None = None,
+                        recalc: bool = False,
+                        copy: bool = True
+                        ):
         """Return the data used by plot_pvalue.
 
         Access the data arrays and preferences defining the histogram plot
@@ -9884,6 +10058,10 @@ class Session(NoNewAttributesAfterInit):
         model using faked data with Poisson noise. Data returned includes the
         likelihood ratio computed using the observed data, and the p-value,
         used to reject or accept the null model.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         .. versionchanged:: 4.17.0
            The "wstat" statistic can now be used with this routine.
@@ -9913,6 +10091,10 @@ class Session(NoNewAttributesAfterInit):
            The default value (``False``) means that the results from the
            last call to `plot_pvalue` or `get_pvalue_plot` are
            returned. If ``True``, the values are re-calculated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -9946,7 +10128,7 @@ class Session(NoNewAttributesAfterInit):
 
         lrplot = self._lrplot
         if not recalc:
-            return lrplot
+            return cpy(lrplot, copy)
 
         if null_model is None:
             raise TypeError("null model cannot be None")
@@ -9970,20 +10152,20 @@ class Session(NoNewAttributesAfterInit):
 
         lrplot.prepare(ratios=results.ratios, bins=bins,
                        niter=num, lr=results.lr, ppp=results.ppp)
-        return lrplot
+        return cpy(lrplot, copy)
 
     #
     # Sampling functions
     #
-    # DOC-TODO: This copies from sherpa/sim/sample.py, so can
-    # docstrings be shared (whether directly or via functools)?
-    # Unfortunately not quite a direct copy, so hard
-    # to see how to do
-
-    def normal_sample(self, num=1, sigma=1, correlate=True,
-                      id: Optional[IdType] = None,
-                      otherids: Sequence[IdType] = (),
-                      numcores=None):
+    def normal_sample(self,
+                      num: int = 1,
+                      scale: float = 1,
+                      correlate: bool = True,
+                      id: IdType | None = None,
+                      otherids: IdTypes = (),
+                      numcores: int | None = None,
+                      clip: ClipValue = "none"
+                      ) -> np.ndarray:
         """Sample the fit statistic by taking the parameter values
         from a normal distribution.
 
@@ -9991,13 +10173,21 @@ class Session(NoNewAttributesAfterInit):
         drawing values from a uni- or multi-variate normal (Gaussian)
         distribution, and calculate the fit statistic.
 
+        .. versionchanged:: 4.18.0
+           The sigma parameter has been renamed to scale, and the code
+           has been updated so that changing it will change the
+           sampled values. The random state returned by get_rng is now
+           used for the sampling. The clip parameter has been added,
+           and the return array now ends in a column indicating
+           whether any parameter in the row was clipped.
+
         Parameters
         ----------
         num : int, optional
            The number of samples to use (default is 1).
-        sigma : number, optional
-           The width of the normal distribution (the default
-           is 1).
+        scale : number, optional
+           Scale factor applied to the sigma values from the fit
+           before sampling the normal distribution.
         correlate : bool, optional
            Should a multi-variate normal be used, with parameters
            set by the covariance matrix (``True``) or should a
@@ -10010,12 +10200,19 @@ class Session(NoNewAttributesAfterInit):
         numcores : optional
            The number of CPU cores to use. The default is to use all
            the cores on the machine.
+        clip : {'hard', 'soft', 'none'}, optional
+           What clipping strategy should be applied to the sampled
+           parameters. The default ('none') applies no clipping,
+           'hard' uses the hard parameter limits, and 'soft' the soft
+           limits.
 
         Returns
         -------
         samples
            A NumPy array table with the first column representing the
-           statistic and later columns the parameters used.
+           statistic, the later columns the parameters used, and the
+           last column indicating whether any parameter in the row was
+           clipped. The number of rows is given by the num argument.
 
         See Also
         --------
@@ -10027,12 +10224,17 @@ class Session(NoNewAttributesAfterInit):
 
         Notes
         -----
+
+        It is expected that the model has already been fit to the
+        data.
+
         All thawed model parameters are sampled from the Gaussian
-        distribution, where the mean is set as the best-fit parameter
-        value and the variance is determined by the diagonal elements
-        of the covariance matrix. The multi-variate Gaussian is
-        assumed by default for correlated parameters, using the
-        off-diagonal elements of the covariance matrix.
+        distribution. The mean is set as the current parameter
+        values. The variance is calculated from the covariance matrix
+        of the fit multiplied by scale * scale. When correlate is
+        False the diagonal of the matrix is used, so the parameters
+        are uncorrelated. When correlate is True the full matrix is
+        used, allowing for correlations between the parameters.
 
         Examples
         --------
@@ -10043,25 +10245,64 @@ class Session(NoNewAttributesAfterInit):
 
         >>> ans = normal_sample(num=10000)
         >>> ans.shape
-        (1000, 4)
+        (1000, 5)
         >>> np.median(ans[:,0])
         119.82959326927781
 
+        Sample the thawed parameters using the covariance matrix, to
+        account for correlations between the parameters:
+
+        >>> ans = normal_sample(num=1000, correlate=True)
+
+        Ensure that the sampling is repeatable by fixing the random
+        number generator (RNG), and then plot the statistic value (y
+        axis) against the first thawed parmeter (x axis):
+
+        >>> set_rng(np.random.default_rng(2462357))
+        >>> res = normal_sample(id=1000)
+        >>> plot_scatter(res[:, 1], res[:, 0], ylabel="scatter")
+
+        Compare the PDF of the first thawed parameter when using the
+        calculated errors versus twice them:
+
+        >>> res1 = normal_sample(id=1000)
+        >>> res2 = normal_sample(id=1000, scale=2)
+        >>> plot_pdf(res1[:, 1], bins=20)
+        >>> plot_pdf(res2[:, 1], bins=20, overplot=True)
+
+        Sample the model fits for datasets 1, 2, and 3:
+
+        >>> res = normal_sample(num=1000, correlate=True, id=1, otherids=(2, 3))
+
         """
         ids, fit = self._get_fit(id, otherids)
-        return sherpa.sim.normal_sample(fit, num, sigma, correlate, numcores)
+        rng = self.get_rng()
+        return sherpa.sim.normal_sample(fit, num=num, scale=scale,
+                                        correlate=correlate,
+                                        numcores=numcores, rng=rng,
+                                        clip=clip)
 
     # DOC-TODO: improve the description of factor parameter
-    def uniform_sample(self, num=1, factor=4,
-                       id: Optional[IdType] = None,
-                       otherids: Sequence[IdType] = (),
-                       numcores=None):
+    def uniform_sample(self,
+                       num: int = 1,
+                       factor: float = 4,
+                       id: IdType | None = None,
+                       otherids: IdTypes = (),
+                       numcores: int | None = None,
+                       clip: ClipValue = "none"
+                       ) -> np.ndarray:
         """Sample the fit statistic by taking the parameter values
         from an uniform distribution.
 
         For each iteration (sample), change the thawed parameters by
         drawing values from a uniform distribution, and calculate the
         fit statistic.
+
+        .. versionchanged:: 4.18.0
+           The random state returned by get_rng is now used for the
+           sampling. The clip parameter has been added, and the return
+           array now ends in a column indicating whether any parameter
+           in the row was clipped.
 
         Parameters
         ----------
@@ -10077,12 +10318,19 @@ class Session(NoNewAttributesAfterInit):
         numcores : optional
            The number of CPU cores to use. The default is to use all
            the cores on the machine.
+        clip : {'hard', 'soft', 'none'}, optional
+           What clipping strategy should be applied to the sampled
+           parameters. The default ('none') applies no clipping,
+           'hard' uses the hard parameter limits, and 'soft' the soft
+           limits.
 
         Returns
         -------
         samples
            A NumPy array table with the first column representing the
-           statistic and later columns the parameters used.
+           statistic, the later columns the parameters used, and the
+           last column indicating whether any parameter in the row was
+           clipped.  The number of rows is given by the num argument.
 
         See Also
         --------
@@ -10099,26 +10347,39 @@ class Session(NoNewAttributesAfterInit):
         parameters. The median value of the statistic calculated by
         `uniform_sample` is returned:
 
-        >>> ans = uniform_sample(num=10000)
+        >>> ans = uniform_sample(num=1000)
         >>> ans.shape
-        (1000, 4)
+        (1000, 5)
         >>> np.median(ans[:,0])
         284.66534775948134
 
         """
         ids, fit = self._get_fit(id, otherids)
-        return sherpa.sim.uniform_sample(fit, num, factor, numcores)
+        rng = self.get_rng()
+        return sherpa.sim.uniform_sample(fit, num=num, factor=factor,
+                                         numcores=numcores, rng=rng,
+                                         clip=clip)
 
-    def t_sample(self, num=1, dof=None,
-                 id: Optional[IdType] = None,
-                 otherids: Sequence[IdType] = (),
-                 numcores=None):
+    def t_sample(self,
+                 num: int = 1,
+                 dof: int | None = None,
+                 id: IdType | None = None,
+                 otherids: IdTypes = (),
+                 numcores: int | None = None,
+                 clip: ClipValue = "none"
+                 ) -> np.ndarray:
         """Sample the fit statistic by taking the parameter values from
         a Student's t-distribution.
 
         For each iteration (sample), change the thawed parameters
         by drawing values from a Student's t-distribution, and
         calculate the fit statistic.
+
+        .. versionchanged:: 4.18.0
+           The random state returned by get_rng is now used for the
+           sampling. The clip parameter has been added, and the return
+           array now ends in a column indicating whether any parameter
+           in the row was clipped.
 
         Parameters
         ----------
@@ -10135,12 +10396,19 @@ class Session(NoNewAttributesAfterInit):
         numcores : optional
            The number of CPU cores to use. The default is to use all
            the cores on the machine.
+        clip : {'hard', 'soft', 'none'}, optional
+           What clipping strategy should be applied to the sampled
+           parameters. The default ('none') applies no clipping,
+           'hard' uses the hard parameter limits, and 'soft' the soft
+           limits.
 
         Returns
         -------
         samples
            A NumPy array table with the first column representing the
-           statistic and later columns the parameters used.
+           statistic, the later columns the parameters used, and the
+           last column indicating whether any parameter in the row was
+           clipped.  The number of rows is given by the num argument.
 
         See Also
         --------
@@ -10157,18 +10425,22 @@ class Session(NoNewAttributesAfterInit):
         parameters. The median value of the statistic calculated by
         `t_sample` is returned:
 
-        >>> ans = t_sample(num=10000)
+        >>> ans = t_sample(num=1000)
         >>> ans.shape
-        (1000, 4)
+        (1000, 5)
         >>> np.median(ans[:,0])
         119.9764357725326
 
         """
         ids, fit = self._get_fit(id, otherids)
         if dof is None:
-            dof = (len(fit.data.eval_model_to_fit(fit.model)) -
-                   len(fit.model.thawedpars))
-        return sherpa.sim.t_sample(fit, num, dof, numcores)
+            dof = len(fit.data.eval_model_to_fit(fit.model)) - \
+                len(fit.model.thawedpars)
+
+        rng = self.get_rng()
+        return sherpa.sim.t_sample(fit, num=num, dof=dof,
+                                   numcores=numcores, rng=rng,
+                                   clip=clip)
 
     ###########################################################################
     # Error estimation
@@ -10773,7 +11045,7 @@ class Session(NoNewAttributesAfterInit):
         matrix is just the variance of the parameter:
 
         >>> res.extra_output
-        array([[ 6.19847635]])
+        array([[6.19847635]])
 
         """
         if self._covariance_results is None:
@@ -11082,6 +11354,10 @@ class Session(NoNewAttributesAfterInit):
         order is unimportant, since any argument that is not defined
         as a model parameter is assumed to be a data id.
 
+        The screen output from the error analysis can be controlled
+        with the `SherpaVerbosity` context manager, as shown in the
+        examples.
+
         The `covar` command is different to `conf`, in that in that
         all other thawed parameters are fixed, rather than being
         allowed to float to new best-fit values.  While `conf` is more
@@ -11162,6 +11438,16 @@ class Session(NoNewAttributesAfterInit):
 
         >>> covar(1, 3, 4, line, clus.kt)
 
+        The messages from `covar` use the standard Sherpa logging
+        infrastructure, and so can be ignored by using
+        `SherpaVerbosity`:
+
+        >>> from sherpa.utils.logging import SherpaVerbosity
+        >>> with SherpaVerbosity("WARN"):
+        ...     covar()
+        ...
+        >>> res = get_covar_results()
+
         """
         self._covariance_results = self._est_errors(args, 'covariance')
 
@@ -11214,6 +11500,10 @@ class Session(NoNewAttributesAfterInit):
         When called with multiple ``ids`` or ``parameters`` values, the
         order is unimportant, since any argument that is not defined
         as a model parameter is assumed to be a data id.
+
+        The screen output from the error analysis can be controlled
+        with the `SherpaVerbosity` context manager, as shown in the
+        examples.
 
         The `conf` function is different to `covar`, in that in that
         all other thawed parameters are allowed to float to new
@@ -11283,8 +11573,8 @@ class Session(NoNewAttributesAfterInit):
         near the minimum, the gradient of the function is zero or
         negligible, respectively. So the leading term of the expansion
         is quadratic.  The best root finding algorithm for a curve
-        which is approximately parabolic is Muller's method [1].
-        Muller's method is a generalization of the secant method [2]:
+        which is approximately parabolic is Muller's method [1]_.
+        Muller's method is a generalization of the secant method [2]_:
         the secant method is an iterative root finding method that
         approximates the function by a straight line through two
         points, whereas Muller's method is an iterative root finding
@@ -11320,12 +11610,12 @@ class Session(NoNewAttributesAfterInit):
         References
         ----------
 
-        1. Muller, David E., "A Method for Solving Algebraic
-           Equations Using an Automatic Computer," MTAC, 10
-           (1956), 208-215.
+        .. [1] Muller, David E., "A Method for Solving Algebraic
+               Equations Using an Automatic Computer," MTAC, 10
+               (1956), 208-215.
 
-        2. Numerical Recipes in Fortran, 2nd edition, 1986, Press
-           et al., p. 347
+        .. [2] Numerical Recipes in Fortran, 2nd edition, 1986, Press
+               et al., p. 347
 
         Examples
         --------
@@ -11369,6 +11659,16 @@ class Session(NoNewAttributesAfterInit):
         3, and 4:
 
         >>> conf(1, 3, 4, line, clus.kt)
+
+        The messages from `conf` use the standard Sherpa logging
+        infrastructure, and so can be ignored by using
+        `SherpaVerbosity`:
+
+        >>> from sherpa.utils.logging import SherpaVerbosity
+        >>> with SherpaVerbosity("WARN"):
+        ...     conf()
+        ...
+        >>> res = get_conf_results()
 
         """
         self._confidence_results = self._est_errors(args, 'confidence')
@@ -11828,21 +12128,28 @@ class Session(NoNewAttributesAfterInit):
         """
         return self._pyblocxs.list_samplers()
 
-    # DOC-TODO: add pointers on what to do with the return values
     def get_draws(self,
-                  id: Optional[IdType] = None,
-                  otherids: Sequence[IdType] = (),
-                  niter=1000, covar_matrix=None):
+                  id: IdType | None = None,
+                  otherids: IdTypes = (),
+                  niter: int = 1000,
+                  covar_matrix: np.ndarray | None = None
+                  ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Run the pyBLoCXS MCMC algorithm.
 
         The function runs a Markov Chain Monte Carlo (MCMC) algorithm
         designed to carry out Bayesian Low-Count X-ray Spectral
         (BLoCXS) analysis. It explores the model parameter space at
-        the suspected statistic minimum (i.e.  after using `fit`). The return
-        values include the statistic value, parameter values, and an
-        acceptance flag indicating whether the row represents a jump from the
-        current location or not. For more information see the
-        `sherpa.sim` module and the reference given below.
+        the suspected statistic minimum (i.e.  after using `fit`). The
+        return values include the statistic value, parameter values,
+        and an acceptance flag indicating whether the row represents a
+        jump from the current location or not. For more information
+        see the `sherpa.sim` module and the reference given below.
+
+        .. versionchanged:: 4.18.0
+           If ``covar_matrix`` is left unset then the covariance
+           matrix is now always re-calculated. This means that
+           `covar` is no-longer needed to be called before this
+           routine.
 
         Parameters
         ----------
@@ -11854,8 +12161,9 @@ class Session(NoNewAttributesAfterInit):
         niter : int, optional
            The number of draws to use. The default is ``1000``.
         covar_matrix : 2D array, optional
-           The covariance matrix to use. If ``None`` then the
-           result from `get_covar_results().extra_output` is used.
+           The covariance matrix to use. If ``None`` then the matrix
+           is calculated for the dataset given by the ``id`` and
+           ``otherids`` arguments.
 
         Returns
         -------
@@ -11894,10 +12202,10 @@ class Session(NoNewAttributesAfterInit):
         References
         ----------
 
-        `"Analysis of Energy Spectra with Low Photon Counts via
-        Bayesian Posterior Simulation", van Dyk, D.A., Connors, A.,
-        Kashyap, V.L., & Siemiginowska, A.  2001, Ap.J., 548, 224
-        <https://adsabs.harvard.edu/abs/2001ApJ...548..224V>`_
+        .. [1] `"Analysis of Energy Spectra with Low Photon Counts via
+               Bayesian Posterior Simulation", van Dyk, D.A., Connors, A.,
+               Kashyap, V.L., & Siemiginowska, A.  2001, Ap.J., 548, 224
+               <https://adsabs.harvard.edu/abs/2001ApJ...548..224V>`
 
         Examples
         --------
@@ -11914,10 +12222,9 @@ class Session(NoNewAttributesAfterInit):
         results.
 
         >>> fit()
-        >>> covar()
         >>> stats, accept, params = get_draws(1, niter=1e4)
         >>> plot_trace(stats, name='stat')
-        >>> names = [p.fullname for p in get_source().pars if not p.frozen]
+        >>> names = [p.fullname for p in get_source().get_thawed_pars()]
         >>> plot_cdf(params[0,:], name=names[0], xlabel=names[0])
         >>> plot_pdf(params[1,:], name=names[1], xlabel=names[1])
         >>> accept[:-1].sum() * 1.0 / len(accept - 1)
@@ -11926,23 +12233,31 @@ class Session(NoNewAttributesAfterInit):
         The following runs the chain on multiple data sets, with
         identifiers 'core', 'jet1', and 'jet2':
 
-        >>> stats, accept, params = get_draws('core', ['jet1', 'jet2'], niter=1e4)
+        >>> res = get_draws('core', ['jet1', 'jet2'], niter=1e4)
+        >>> stats, accept, params = res
+
+        Fit models to datasets 3 and 4, then calculate the covariance
+        matrix (stored in the extra_output field) and pass it through
+        to get_draws (which also evaluates the models for datasets 3
+        and 4):
+
+        >>> fit(3, 4)
+        >>> covar(3, 4)
+        >>> cmat = get_covar_results().extra_output
+        >>> res = get_draws(id=3, otherids=[4], covar_matrix=cmat)
 
         """
 
         ids, fit = self._get_fit(id, otherids)
 
-        # Allow the user to jump from a user defined point in parameter space?
-        # Meaning let the user set up parameter space without fitting first.
-
-        # fit_results = self.get_fit_results()
-        # if fit_results is None:
-        #    raise TypeError("Fit has not been run")
-
         if covar_matrix is None:
-            covar_results = self.get_covar_results()
-            if covar_results is None:
-                raise TypeError("Covariance has not been calculated")
+            # Always recalculate the covariance matrix, even if covar
+            # has just been called, but hide the screen output. This
+            # data is not stored so as to not confuse users about what
+            # data get_covar_results() is returning.
+            #
+            with SherpaVerbosity("ERROR"):
+                covar_results = self._est_errors(ids, 'covariance')
 
             covar_matrix = covar_results.extra_output
 
@@ -11955,6 +12270,68 @@ class Session(NoNewAttributesAfterInit):
     #
     # Plot object access
     #
+
+    def _get_plot_objects(self,
+                          ids: IdType | IdTypes | None,
+                          getfunc: Callable[..., Plot | HistogramPlot | sherpa.plot.Contour],
+                          *,
+                          recalc: bool = True,
+                          **kwargs
+                          ) -> MultiPlot:
+        """Access the plot objects.
+
+        Parameters
+        ----------
+        ids : int or str or sequence of int or str or None
+            The dataset identifier or identifiers.
+        getfunc : callable
+            Given the id and recalc parameters, and the contents of
+            kwargs, return a plot object.
+        recalc : bool, optional
+            Should the plot object be recalculated or do we use the
+            previous object?
+        **kwargs
+            Extra arguments to be sent to getfunc
+
+        Returns
+        -------
+        plots : MultiPlot
+           The plot data.
+
+        Notes
+        -----
+        Should recalc be True when ids is a sequence not a scalar?
+
+        """
+
+        plotobj = MultiPlot()
+
+        # Each getfunc call returns the plot object for the given plot
+        # type. Repeated calls will return the same object, so a copy
+        # is needed. However, we want the first identifier to be
+        # "remembered" by the system, to retain the behaviour prior to
+        # 4.18.0 (and to support the common case of only being sent a
+        # single identifier).
+        #
+        # So, reverse the identifier list to process them in reverse
+        # order (so that the first identifier is evaluated last),
+        # copying all but the last one. Then reverse this list when
+        # adding the plots to the MultiPlot.
+        #
+        idvals = self._get_idlist(ids)
+        nids = len(idvals)
+        plots = []
+        for idx, idval in enumerate(reversed(idvals), 1):
+            copyarg = idx != nids
+            plot = getfunc(id=idval, recalc=recalc, copy=copyarg, **kwargs)
+            plots.append(plot)
+
+        # Add the plots to the MultiPlot but fix the order.
+        #
+        for plot in reversed(plots):
+            plotobj.add(plot)
+
+        return plotobj
 
     def get_split_plot(self):
         """Return the plot attributes for displays with multiple plots.
@@ -11981,9 +12358,15 @@ class Session(NoNewAttributesAfterInit):
         return self._splitplot
 
     def get_data_plot(self,
-                      id: Optional[IdType] = None,
-                      recalc=True):
+                      id: IdType | None = None,
+                      recalc: bool = True,
+                      copy: bool = True
+                      ):
         """Return the data used by plot_data.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -11994,6 +12377,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `plot_data` (or `get_data_plot`) are returned, otherwise
            the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12031,15 +12418,15 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(data, self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     # DOC-TODO: discussion of preferences needs better handling
     # of how it interacts with the chosen plot backend.
     #
     def get_plot_prefs(self,
                        plottype: str,
-                       id: Optional[IdType] = None,
-                       **kwargs):
+                       id: IdType | None = None,
+                       **kwargs) -> PrefsType:
         """Return the preferences for the given plot type.
 
         .. versionadded:: 4.16.0
@@ -12067,14 +12454,62 @@ class Session(NoNewAttributesAfterInit):
 
         Notes
         -----
-        The meaning of the fields depend on the chosen plot backend.
-        A value of ``None`` means to use the default value for that
-        attribute, or not to use that setting.
-
         The "fit" argument can not be used, even though there is a
         get_fit_plot call. Either use the "data" or "model" arguments
         to access the desired plot type, or use get_fit_plot() and
         access the dataplot and modelplot attributes directly.
+
+        The meaning of the fields depend on the chosen plot backend.
+        A value of ``None`` means to use the default value for that
+        attribute, or not to use that setting.
+
+        The following preferences are recognized by the matplotlib
+        backend:
+
+        ``alpha``
+           The transparency value used to draw the line or symbol,
+           where 0 is fully transparent and 1 is fully opaque.
+
+        ``barsabove``
+           The barsabove argument for the matplotlib errorbar function.
+
+        ``capsize``
+           The capsize argument for the matplotlib errorbar function.
+
+        ``color``
+           The color to use (will be over-ridden by more-specific
+           options below).
+
+        ``ecolor``
+           The color to draw error bars.
+
+        ``linestyle``
+           How should the line connecting the data points be drawn.
+
+        ``marker``
+           What style is used for the symbols.
+
+        ``markerfacecolor``
+           What color to draw the symbol representing the data points.
+
+        ``markersize``
+           What size is the symbol drawn.
+
+        ``xerrorbars``
+           Should error bars be drawn for the X axis.
+
+        ``xlog``
+           Should the X axis be drawn with a logarithmic scale? This
+           field can also be changed with the `set_xlog` and
+           `set_xlinear` functions.
+
+        ``yerrorbars``
+           Should error bars be drawn for the Y axis.
+
+        ``ylog``
+           Should the Y axis be drawn with a logarithmic scale? This
+           field can also be changed with the `set_ylog` and
+           `set_ylinear` functions.
 
         Examples
         --------
@@ -12105,15 +12540,17 @@ class Session(NoNewAttributesAfterInit):
             raise ArgumentErr(f"Use 'data' or 'model' instead of '{plottype}'")
 
         get = getattr(self, f"get_{ptype}_plot")
-        plotobj = get(id, recalc=False, **kwargs)
+        plotobj = get(id, recalc=False, copy=False, **kwargs)
         return get_plot_prefs(plotobj)
 
     def get_data_plot_prefs(self,
-                            id: Optional[IdType] = None):
+                            id: IdType | None = None
+                            ) -> PrefsType:
         """Return the preferences for plot_data.
 
         The plot preferences may depend on the data set,
-        so it is now an optional argument.
+        so it is now an optional argument. The `get_plot_prefs`
+        routine should be used instead.
 
         .. versionchanged:: 4.12.2
            The id argument has been given.
@@ -12138,65 +12575,12 @@ class Session(NoNewAttributesAfterInit):
 
         Notes
         -----
-        The meaning of the fields depend on the chosen plot backend.
-        A value of ``None`` means to use the default value for that
-        attribute, unless indicated otherwise. These preferences
-        are used by the following commands: `plot_data`, `plot_bkg`,
-        `plot_ratio`, and the "fit" variants, such as `plot_fit`,
-        `plot_fit_resid`, and `plot_bkg_fit`.
+        These preferences are used by the following commands:
+        `plot_data`, `plot_bkg`, `plot_ratio`, and the "fit" variants,
+        such as `plot_fit`, `plot_fit_resid`, and `plot_bkg_fit`.
 
-        The following preferences are recognized by the matplotlib
-        backend:
-
-        ``alpha``
-           The transparency value used to draw the line or symbol,
-           where 0 is fully transparent and 1 is fully opaque.
-
-        ``barsabove``
-           The barsabove argument for the matplotlib errorbar function.
-
-        ``capsize``
-           The capsize argument for the matplotlib errorbar function.
-
-        ``color``
-           The color to use (will be over-ridden by more-specific
-           options below). The default is ``None``.
-
-        ``ecolor``
-           The color to draw error bars. The default is ``None``.
-
-        ``linestyle``
-           How should the line connecting the data points be drawn.
-           The default is 'None', which means no line is drawn.
-
-        ``marker``
-           What style is used for the symbols. The default is ``'.'``
-           which indicates a point.
-
-        ``markerfacecolor``
-           What color to draw the symbol representing the data points.
-           The default is ``None``.
-
-        ``markersize``
-           What size is the symbol drawn. The default is ``None``.
-
-        ``xerrorbars``
-           Should error bars be drawn for the X axis. The default is
-           ``False``.
-
-        ``xlog``
-           Should the X axis be drawn with a logarithmic scale? The
-           default is ``False``. This field can also be changed with the
-           `set_xlog` and `set_xlinear` functions.
-
-        ``yerrorbars``
-           Should error bars be drawn for the Y axis. The default is
-           ``True``.
-
-        ``ylog``
-           Should the Y axis be drawn with a logarithmic scale? The
-           default is ``False``. This field can also be changed with the
-           `set_ylog` and `set_ylinear` functions.
+        The preferences recognized by the matplotlib backend are the
+        same as for `get_plot_prefs`.
 
         Examples
         --------
@@ -12210,14 +12594,20 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_data_plot(id, recalc=False)
+        plotobj = self.get_data_plot(id, recalc=False, copy=False)
         return get_plot_prefs(plotobj)
 
     # also in sherpa.astro.utils (copies this docstring)
     def get_model_plot(self,
-                       id: Optional[IdType] = None,
-                       recalc=True):
+                       id: IdType | None = None,
+                       recalc: bool = True,
+                       copy: bool = True
+                       ):
         """Return the data used to create the model plot.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12228,6 +12618,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `plot_model` (or `get_model_plot`) are returned, otherwise
            the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12259,13 +12653,19 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(data, self.get_model(id), self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     # also in sherpa.astro.utils (does not copy this docstring)
     def get_source_plot(self,
-                        id: Optional[IdType] = None,
-                        recalc=True):
+                        id: IdType | None = None,
+                        recalc: bool = True,
+                        copy: bool = True
+                        ):
         """Return the data used to create the source plot.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12276,6 +12676,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `plot_source` (or `get_source_plot`) are returned, otherwise
            the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12332,10 +12736,19 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(data, self.get_source(idval), self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
-    def get_model_component_plot(self, id, model=None, recalc=True):
+    def get_model_component_plot(self,
+                                 id,
+                                 model=None,
+                                 recalc: bool = True,
+                                 copy: bool = True
+                                 ):
         """Return the data used to create the model-component plot.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12348,6 +12761,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `plot_model_component` (or `get_model_component_plot`)
            are returned, otherwise the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12405,10 +12822,10 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(data, model, self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_model_components_plot(self,
-                                  id: Optional[IdType] = None
+                                  id: IdType | None = None,
                                   ) -> MultiPlot:
         """Return the data used by plot_model_components.
 
@@ -12454,8 +12871,17 @@ class Session(NoNewAttributesAfterInit):
                                      model=model, idval=idval)
 
     # sherpa.astro.utils version copies this docstring
-    def get_source_component_plot(self, id, model=None, recalc=True):
+    def get_source_component_plot(self,
+                                  id,
+                                  model=None,
+                                  recalc: bool = True,
+                                  copy: bool = True
+                                  ):
         """Return the data used by plot_source_component.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12468,6 +12894,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `plot_source_component` (or `get_source_component_plot`)
            are returned, otherwise the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12529,10 +12959,10 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(data, model, self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_source_components_plot(self,
-                                   id: Optional[IdType] = None
+                                   id: IdType | None = None
                                    ) -> MultiPlot:
         """Return the data used by plot_source_components.
 
@@ -12577,11 +13007,14 @@ class Session(NoNewAttributesAfterInit):
         return get_components_helper(self.get_source_component_plot,
                                      model=model, idval=idval)
 
-    def get_model_plot_prefs(self, id: Optional[IdType] = None):
+    def get_model_plot_prefs(self,
+                             id: IdType | None = None
+                             ) -> PrefsType:
         """Return the preferences for plot_model.
 
         The plot preferences may depend on the data set,
-        so it is now an optional argument.
+        so it is now an optional argument. The `get_plot_prefs`
+        routine should be used instead.
 
         .. versionchanged:: 4.12.2
            The id argument has been given.
@@ -12601,20 +13034,18 @@ class Session(NoNewAttributesAfterInit):
 
         See Also
         --------
-        get_plot_prefs, plot_model, set_xlinearm set_xlog, set_ylinear,
+        get_plot_prefs, plot_model, set_xlinearm, set_xlog, set_ylinear,
         set_ylog
 
         Notes
         -----
-        The meaning of the fields depend on the chosen plot backend.
-        A value of ``None`` means to use the default value for that
-        attribute, unless indicated otherwise. These preferences are
-        used by the following commands: `plot_model`, `plot_ratio`,
-        `plot_bkg_model`, and the "fit" variants, such as `plot_fit`,
-        `plot_fit_resid`, and `plot_bkg_fit`.
+        These preferences are used by the following commands:
+        `plot_model`, `plot_ratio`, `plot_bkg_model`, and the "fit"
+        variants, such as `plot_fit`, `plot_fit_resid`, and
+        `plot_bkg_fit`.
 
         The preferences recognized by the matplotlib backend are the
-        same as for `get_data_plot_prefs`.
+        same as for `get_plot_prefs`.
 
         Examples
         --------
@@ -12627,12 +13058,14 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_model_plot(id, recalc=False)
+        plotobj = self.get_model_plot(id, recalc=False, copy=False)
         return get_plot_prefs(plotobj)
 
     def get_fit_plot(self,
-                     id: Optional[IdType] = None,
-                     recalc=True):
+                     id: IdType | None = None,
+                     recalc: bool = True,
+                     copy: bool = True
+                     ):
         """Return the data used to create the fit plot.
 
         Parameters
@@ -12644,6 +13077,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `plot_fit` (or `get_fit_plot`) are returned, otherwise
            the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12693,16 +13130,22 @@ class Session(NoNewAttributesAfterInit):
 
         plotobj = self._plot_types["fit"][0]
         if recalc:
-            dataobj = self.get_data_plot(id, recalc=recalc)
-            modelobj = self.get_model_plot(id, recalc=recalc)
+            dataobj = self.get_data_plot(id, recalc=recalc, copy=copy)
+            modelobj = self.get_model_plot(id, recalc=recalc, copy=copy)
             plotobj.prepare(dataobj, modelobj)
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_resid_plot(self,
-                       id: Optional[IdType] = None,
-                       recalc=True):
+                       id: IdType | None = None,
+                       recalc: bool = True,
+                       copy: bool = True
+                       ):
         """Return the data used by plot_resid.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12713,6 +13156,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `plot_resid` (or `get_resid_plot`) are returned, otherwise
            the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12773,12 +13220,18 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(data, self.get_model(id), self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_delchi_plot(self,
-                        id: Optional[IdType] = None,
-                        recalc=True):
+                        id: IdType | None = None,
+                        recalc: bool = True,
+                        copy: bool = True
+                        ):
         """Return the data used by plot_delchi.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12789,6 +13242,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `plot_delchi` (or `get_delchi_plot`) are returned, otherwise
            the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -12850,12 +13307,18 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(data, self.get_model(id), self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_chisqr_plot(self,
-                        id: Optional[IdType] = None,
-                        recalc=True):
+                        id: IdType | None = None,
+                        recalc: bool = True,
+                        copy: bool = True
+                        ):
         """Return the data used by plot_chisqr.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12927,12 +13390,18 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(data, self.get_model(id), self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_ratio_plot(self,
-                       id: Optional[IdType] = None,
-                       recalc=True):
+                       id: IdType | None = None,
+                       recalc: bool = True,
+                       copy: bool = True
+                       ):
         """Return the data used by plot_ratio.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -12943,6 +13412,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `plot_ratio` (or `get_ratio_plot`) are returned, otherwise
            the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -13004,12 +13477,18 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(data, self.get_model(id), self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_data_contour(self,
-                         id: Optional[IdType] = None,
-                         recalc=True):
+                         id: IdType | None = None,
+                         recalc: bool = True,
+                         copy: bool = True
+                         ) -> sherpa.plot.DataContour:
         """Return the data used by contour_data.
+
+        .. versionchanged:: 4.19.0
+           The contour object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -13020,6 +13499,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `contour_data` (or `get_data_contour`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the contour object copied before being returned? If so then
+           the contour attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -13055,11 +13538,12 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(self.get_data(id), self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_contour_prefs(self,
                           contourtype: str,
-                          id: Optional[IdType] = None):
+                          id: IdType | None = None
+                          ) -> PrefsType:
         """Return the preferences for the given contour type.
 
         .. versionadded:: 4.16.0
@@ -13117,9 +13601,9 @@ class Session(NoNewAttributesAfterInit):
             raise ArgumentErr("Use 'data' or 'model' instead of 'fit'")
 
         get = getattr(self, f"get_{ctype}_contour")
-        return get(id, recalc=False).contour_prefs
+        return get(id, recalc=False, copy=False).contour_prefs
 
-    def get_data_contour_prefs(self):
+    def get_data_contour_prefs(self) -> PrefsType:
         """Return the preferences for contour_data.
 
         Returns
@@ -13167,12 +13651,18 @@ class Session(NoNewAttributesAfterInit):
         >>> contour_data()
 
         """
-        return self.get_data_contour(id, recalc=False).contour_prefs
+        return self.get_data_contour(recalc=False, copy=False).contour_prefs
 
     def get_model_contour(self,
-                          id: Optional[IdType] = None,
-                          recalc=True):
+                          id: IdType | None = None,
+                          recalc: bool = True,
+                          copy: bool = True
+                          ) -> sherpa.plot.ModelContour:
         """Return the data used by contour_model.
+
+        .. versionchanged:: 4.19.0
+           The contour object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -13183,6 +13673,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `contour_model` (or `get_model_contour`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the contour object copied before being returned? If so then
+           the contour attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -13218,12 +13712,18 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(self.get_data(id), self.get_model(id), self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_source_contour(self,
-                           id: Optional[IdType] = None,
-                           recalc=True):
+                           id: IdType | None = None,
+                           recalc: bool = True,
+                           copy: bool = True
+                           ) -> sherpa.plot.SourceContour:
         """Return the data used by contour_source.
+
+        .. versionchanged:: 4.19.0
+           The contour object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -13234,6 +13734,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `contour_source` (or `get_source_contour`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the contour object copied before being returned? If so then
+           the contour attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -13269,9 +13773,9 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(self.get_data(id), self.get_source(id), self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
-    def get_model_contour_prefs(self):
+    def get_model_contour_prefs(self) -> PrefsType:
         """Return the preferences for contour_model.
 
         Returns
@@ -13319,12 +13823,18 @@ class Session(NoNewAttributesAfterInit):
         >>> contour_model(overcontour=True)
 
         """
-        return self.get_model_contour(id, recalc=False).contour_prefs
+        return self.get_model_contour(recalc=False, copy=False).contour_prefs
 
     def get_fit_contour(self,
-                        id: Optional[IdType] = None,
-                        recalc=True):
+                        id: IdType | None = None,
+                        recalc: bool = True,
+                        copy: bool = True
+                        ) -> sherpa.plot.FitContour:
         """Return the data used by contour_fit.
+
+        .. versionchanged:: 4.19.0
+           The contour object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -13335,6 +13845,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `contour_fit` (or `get_fit_contour`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the contour object copied before being returned? If so then
+           the contour attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -13372,16 +13886,23 @@ class Session(NoNewAttributesAfterInit):
 
         plotobj = self._contour_types["fit"]
         if recalc:
-            dataobj = self.get_data_contour(id, recalc=recalc)
-            modelobj = self.get_model_contour(id, recalc=recalc)
+            kwargs = {"recalc": recalc, "copy": False}
+            dataobj = self.get_data_contour(id, **kwargs)
+            modelobj = self.get_model_contour(id, **kwargs)
             plotobj.prepare(dataobj, modelobj)
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_resid_contour(self,
-                          id: Optional[IdType] = None,
-                          recalc=True):
+                          id: IdType | None = None,
+                          recalc: bool = True,
+                          copy: bool = True
+                          ) -> sherpa.plot.ResidContour:
         """Return the data used by contour_resid.
+
+        .. versionchanged:: 4.19.0
+           The contour object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -13392,6 +13913,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `contour_resid` (or `get_resid_contour`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the contour object copied before being returned? If so then
+           the contour attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -13428,12 +13953,18 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(self.get_data(id), self.get_model(id), self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_ratio_contour(self,
-                          id: Optional[IdType] = None,
-                          recalc=True):
+                          id: IdType | None = None,
+                          recalc: bool = True,
+                          copy: bool = True
+                          ) -> sherpa.plot.RatioContour:
         """Return the data used by contour_ratio.
+
+        .. versionchanged:: 4.19.0
+           The contour object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -13444,6 +13975,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `contour_ratio` (or `get_ratio_contour`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the contour object copied before being returned? If so then
+           the contour attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -13480,12 +14015,18 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(self.get_data(id), self.get_model(id), self.get_stat())
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_psf_contour(self,
-                        id: Optional[IdType] = None,
-                        recalc=True):
+                        id: IdType | None = None,
+                        recalc: bool = True,
+                        copy: bool = True
+                        ) -> sherpa.plot.PSFContour:
         """Return the data used by contour_psf.
+
+        .. versionchanged:: 4.19.0
+           The contour object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -13496,6 +14037,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `contour_psf` (or `get_psf_contour`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the contour object copied before being returned? If so then
+           the contour attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -13527,12 +14072,18 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(self.get_psf(id), self.get_data(id))
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_kernel_contour(self,
-                           id: Optional[IdType] = None,
-                           recalc=True):
+                           id: IdType | None = None,
+                           recalc: bool = True,
+                           copy: bool = True
+                           ) -> sherpa.plot.PSFKernelContour:
         """Return the data used by contour_kernel.
+
+        .. versionchanged:: 4.19.0
+           The contour object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -13543,6 +14094,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `contour_kernel` (or `get_kernel_contour`) are returned,
            otherwise the data is re-generated.
+        copy : bool, optional
+           Is the contour object copied before being returned? If so then
+           the contour attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -13575,12 +14130,18 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(self.get_psf(id), self.get_data(id))
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_psf_plot(self,
-                     id: Optional[IdType] = None,
-                     recalc=True):
+                     id: IdType | None = None,
+                     recalc: bool = True,
+                     copy: bool = True
+                     ) -> sherpa.plot.PSFContour:
         """Return the data used by plot_psf.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -13591,6 +14152,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `plot_psf` (or `get_psf_plot`) are returned, otherwise
            the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -13621,12 +14186,18 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(self.get_psf(id), self.get_data(id))
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     def get_kernel_plot(self,
-                        id: Optional[IdType] = None,
-                        recalc=True):
+                        id: IdType | None = None,
+                        recalc: bool = True,
+                        copy: bool = True
+                        ) -> sherpa.plot.PSFKernelContour:
         """Return the data used by plot_kernel.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -13637,6 +14208,10 @@ class Session(NoNewAttributesAfterInit):
            If ``False`` then the results from the last call to
            `plot_kernel` (or `get_kernel_plot`) are returned, otherwise
            the data is re-generated.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -13667,17 +14242,19 @@ class Session(NoNewAttributesAfterInit):
         if recalc:
             plotobj.prepare(self.get_psf(id), self.get_data(id))
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     #
     # Line plots
     #
     def _multi_plot(self,
-                    args: Sequence[IdType],
+                    args: Any,
                     plotmeth: Literal["plot", "contour"] = "plot",
-                    rows: Optional[int] = None,
-                    cols: Optional[int] = None,
-                    **kwargs) -> None:
+                    rows: int | None = None,
+                    cols: int | None = None,
+                    ids: IdType | IdTypes | None = None,
+                    **kwargs
+                    ) -> None:
         """Handle the plot() or contour() call.
 
         The arguments are split up into groups - a "command" followed
@@ -13692,6 +14269,8 @@ class Session(NoNewAttributesAfterInit):
             The call.
         rows, cols
             The number of rows or columns (to override split plot).
+        ids
+            If set, use these identifiers for all the plots.
         kwargs
             The keyword arguments to apply to each plot or contour.
 
@@ -13700,7 +14279,7 @@ class Session(NoNewAttributesAfterInit):
         Each group consists of the name of the plot/contour, followed
         by optional arguments. So
 
-            self._multi_plot(["data", "data", "org"], plotmeth="plot")
+          self._multi_plot(["data", "data", "org"], plotmeth="plot")
 
         has two "data" style plots, the first with the default
         identifier and the second with the identifier "org". It is the
@@ -13712,11 +14291,15 @@ class Session(NoNewAttributesAfterInit):
         get the underlying "plot object" via get_<value>_plot or
         get_<value>_contour.
 
-        Multiple arguments can be sent, but they rely on positional
-        ordering only, so
+        The arguments are sent to the plot/contour command as
+        positional arguments except for an optional last argument
+        of a dictionary, which is used to pass keyword arguments,
+        which over-ride any **kwargs settings.
 
-            args = ["model_component", mdl, "model_component", 2, mdl]
-            plotmeth = "plot"
+        The arguments
+
+          args = ["model_component", mdl, "model_component", 2, mdl]
+          plotmeth = "plot"
 
         only works if
 
@@ -13763,32 +14346,106 @@ class Session(NoNewAttributesAfterInit):
         get = getattr(self, f"_get_{plotmeth}type")
         check = getattr(self, f"_check_{plotmeth}type")
 
+        # Store the per plot-area positional arguments in plots and
+        # the keyword arguments in stores.
+        #
+        # The following could avoid the deepcopy calls once all plot
+        # and contour calls accept a copy argument.
+        #
         plots = []
+        stores = []
         largs = list(args)
         while largs:
             plottype = largs.pop(0)
             _check_str_type(plottype, "plottype")
             plottype = get(plottype.lower())
 
+            # Identify the routine to get the plot/contour object, and
+            # what the arguments are, to identify whether the routine
+            # supports multiple ids and whether the first argument is
+            # always the identifier. The sherpa.utils.get_keyword_xxx
+            # routines are not sufficient here, hence signature is
+            # called directly.
+            #
+            funcname = f"get_{plottype}_{plotmeth}"
+            getfunc = getattr(self, funcname)
+            sig = inspect.signature(getfunc)
+            pars = sig.parameters
+
+            # The important check here really is that the annotation
+            # is set, but it makes sense to check it is the expected
+            # value, in case something changes with the code paths.
+            #
+            if list(pars.keys())[0] == "id" and \
+               pars["id"].annotation == "IdType | None":
+                allow_multiple_ids = True
+            else:
+                allow_multiple_ids = False
+
             # Collect the arguments for the get_<>_plot/contour
             # call. Loop through until we hit a supported
             # plot/contour type.
             #
             getargs = []
+
+            # If the ids argument is set, add it to the call.
+            # There is no check
+            # - whether it matches the data (e.g. ids=[1,2] when
+            #   the plot type does not support multiple ids
+            # - whether an identifier is already included
+            # as these are considered user errors.
+            #
+            if ids is not None:
+                getargs.append(ids)
+
             while largs:
-                if check(largs[0]):
+                if isinstance(largs[0], str) and check(largs[0]):
                     break
 
                 getargs.append(largs.pop(0))
 
-            funcname = f"get_{plottype}_{plotmeth}"
-            getfunc = getattr(self, funcname)
+            # If the last element of getargs is a dict then remove it
+            # and add it to stores, otherwse add an empty dict. It
+            # would be nice to have some way other than the isinstance
+            # check, but it is hard, since model components (which can
+            # be included) have dict-like features.
+            #
+            if getargs and isinstance(getargs[-1], dict):
+                stores.append(getargs.pop(-1))
+            else:
+                stores.append({})
 
-            # Need to make sure we have a copy of each plot
-            # object to support plots like
+            # Need to make sure we have a copy of each plot object to
+            # support plots like
+            #
             #    plot("data", 1, "data", 2)
             #
-            plots.append(copy.deepcopy(getfunc(*getargs)))
+            # However, it is complicated when supporting multiple
+            # identifiers such as
+            #
+            #    plot("data", [1, 2], "model", [1, 2])
+            #
+            # since the "get_xxx_plot" calls do not support multiple
+            # identifiers. This logic is dependent on the code - so
+            # both how arguments are typed and what particular
+            # routines do not support multiple identifiers - so these
+            # heuristics may need updating in the future.
+            #
+            if getargs and allow_multiple_ids and \
+               not isinstance(getargs[0], str) and \
+               isinstance(getargs[0], Iterable):
+
+                def getid(id, recalc=True, copy=True):
+                    # Ignore the copy argument
+                    return getfunc(id, *getargs[1:], recalc=True,
+                                   copy=True)
+
+                plotobj = self._get_plot_objects(getargs[0], getid,
+                                                 recalc=True)
+                plots.append(plotobj)
+
+            else:
+                plots.append(getfunc(*getargs, copy=True))
 
         nplots = len(plots)
 
@@ -13800,7 +14457,7 @@ class Session(NoNewAttributesAfterInit):
         over = kwargs.get(f"over{plotmeth}", False)
         # clearwindow = kwargs.get("clearwindow", True)
 
-        # Deconstruct the keyword arguments.
+        # Deconstruct the global keyword arguments.
         #
         kwstore = get_per_plot_kwargs(nplots, kwargs)
 
@@ -13851,7 +14508,14 @@ class Session(NoNewAttributesAfterInit):
             sp._cleared_window = True
 
         with sherpa.plot.backend:
-            for plot, store in zip(plots, kwstore):
+            for plot, local_store, general_store in zip(plots,
+                                                        stores,
+                                                        kwstore):
+                # Take the general options (general_store) and then
+                # apply the per-plot (local_store) arguments.
+                #
+                store = deepcopy(general_store)
+                store.update(local_store)
                 plotfunc(plot, **store)
 
         # Restore the settings. Is this needed?
@@ -14068,8 +14732,8 @@ class Session(NoNewAttributesAfterInit):
     def plot(self,
              *args,
              # At present export_method does not support this
-             # rows: Optional[int] = None,
-             # cols: Optional[int] = None,
+             # rows: int | None = None,
+             # cols: int | None = None,
              **kwargs) -> None:
         """Create one or more plot types.
 
@@ -14077,7 +14741,14 @@ class Session(NoNewAttributesAfterInit):
         arguments it is sent: a plot type, followed by optional
         identifiers, and this can be repeated. If no data set
         identifier is given for a plot type, the default identifier -
-        as returned by `get_default_id` - is used.
+        as returned by `get_default_id` - is used. Multiple
+        identifiers can be set with the ids argument and they will be
+        applied to all the plots.
+
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers for supported plots, or via the ids parameter,
+           and per-plot options can now be set with a dictionary.
 
         .. versionchanged:: 4.17.0
            The keyword arguments can now be set per plot by using a
@@ -14101,6 +14772,10 @@ class Session(NoNewAttributesAfterInit):
            The plot names and identifiers.
         rows, cols
            The number of rows and columns (if set).
+        ids
+           The identifier, or identifiers, to apply to each plot. If
+           left as None then the value should be given after each plot
+           type.
         kwargs
            The plot arguments applied to each plot.
 
@@ -14110,7 +14785,7 @@ class Session(NoNewAttributesAfterInit):
            The label is invalid.
 
         See Also
-        ---------
+        --------
         get_default_id, get_split_plot, set_xlinear, set_xlog,
         set_ylinear, set_ylog
 
@@ -14252,6 +14927,11 @@ class Session(NoNewAttributesAfterInit):
 
         >>> plot("fit", "nucleus", "fit", "jet")
 
+        A single plot is displayed with the fit plot for dataset "jet"
+        overlain on that for dataset "nucleus":
+
+        >>> plot("fit", ids=["nucleus", "jet"])
+
         Draw the data and model plots both with a log-scale for the
         y axis:
 
@@ -14280,9 +14960,9 @@ class Session(NoNewAttributesAfterInit):
 
         >>> plot("data", 2, "model", 2, ylog=[False, True])
 
-        Change the layout to a single column of plots:
+        Change the layout to a single row of plots:
 
-        >>> plot("data", "data", 2, cols=1)
+        >>> plot("data", "data", 2, rows=1)
 
         Use a two-column by three-row display (although in this case
         only one of the rows or cols arguments needed to be given):
@@ -14298,24 +14978,58 @@ class Session(NoNewAttributesAfterInit):
         Draw the data and residuals for the default dataset and then
         overplot those from dataset 2:
 
-        >>> plot("data", "resid", cols=1, color="black")
+        >>> plot("data", "resid", color="black")
         >>> plot("data", 2, "resid", 2, overplot=True, color="black", alpha=0.5)
+
+        An alternative way to plot multiple datasets is to use the
+        ``ids`` argument to define the datasets to use for each plot
+        type:
+
+        >>> plot("data", "resid", ids=[1, 2], color="black", alpha=[1, 0.5])
+
+        Draw the data and residual plots for datasets 1 and 2 with
+        per-plot options. Here, all data will be shown slight
+        transparent (the same value of ``alpha=0.5`` is applied to
+        both datasets), but with different line styles. The first
+        dataset will be shown with a dashed line and the second with a
+        dash-dotted line as specified in the list of linestyle
+        values. The second plot with the residuals will be in orange
+        for both datasets, since ``opts2`` only contains a single
+        value and not a list of parameters.
+
+        >>> opts1 = {"linestyle": ["--", "-."], "alpha": 0.5}
+        >>> opts2 = {"color": "orange"}
+        >>> plot("data", opts1, "resid", opts2, ids=[1, 2], cols=1)
+
+        Repeat the plot by specifying the identifiers for each plot,
+        rather than with the ids argument:
+
+        >>> plot("data", [1, 2], opts1, "resid", [1, 2], opts2, cols=1)
 
         """
 
         rows = kwargs.pop("rows", None)
         cols = kwargs.pop("cols", None)
-        self._multi_plot(args, rows=rows, cols=cols, **kwargs)
+        ids = kwargs.pop("ids", None)
+        self._multi_plot(args, rows=rows, cols=cols, ids=ids,
+                         **kwargs)
 
     def plot_data(self,
-                  id: Optional[IdType] = None,
-                  replot=False, overplot=False,
-                  clearwindow=True, **kwargs) -> None:
+                  id: IdType | IdTypes | None = None,
+                  replot: bool = False,
+                  overplot: bool = False,
+                  clearwindow: bool = True,
+                  **kwargs) -> None:
         r"""Plot the data values.
+
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
 
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         replot : bool, optional
@@ -14363,6 +15077,17 @@ class Session(NoNewAttributesAfterInit):
         >>> set_xlog("data")
         >>> plot_data("jet")
         >>> plot_data("core", overplot=True)
+
+        Draw both datasets on the same plot, with a linear X axis,
+        both drawn in green but with the opacity of the "core" dataset
+        set to 0.5:
+
+        >>> plot_data(["jet", "core"], xlog=False, color="green", alpha=[1, 0.5])
+
+        Label each data set (the behaviour depends on the selected
+        back end):
+
+        >>> plot_data(["jet", "core"], label=["Data: jet", "Data: core"])
 
         The following example requires that the Matplotlib backend
         is selected, and uses a Matplotlib function to create a
@@ -14415,27 +15140,35 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_data_plot(id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_data_plot,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     # DOC-NOTE: also in sherpa.astro.utils
     #  - we include a description of the DataPHA handling here
     #    even though its only relevant to sherpa.astro.ui
     #
     def plot_model(self,
-                   id: Optional[IdType] = None,
-                   replot=False, overplot=False,
-                   clearwindow=True, **kwargs) -> None:
+                   id: IdType | IdTypes | None = None,
+                   replot: bool = False,
+                   overplot: bool = False,
+                   clearwindow: bool = True,
+                   **kwargs) -> None:
         """Plot the model for a data set.
 
         This function plots the model for a data set, which includes
         any instrument response (e.g. a convolution created by
         `set_psf`).
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         replot : bool, optional
@@ -14484,6 +15217,11 @@ class Session(NoNewAttributesAfterInit):
         >>> plot_model(1)
         >>> plot_model(2, overplot=True)
 
+        Overlay the two datasets on the same plot, both in black with
+        with data set 2 using a dashed line style:
+
+        >>> plot_model([1, 2], color="black", linestyle=["solid", "dashed"])
+
         Create the equivalent of ``plot_fit('jet')``:
 
         >>> plot_data('jet')
@@ -14501,14 +15239,23 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_model_plot(id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_model_plot,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     # DOC-NOTE: also in sherpa.astro.utils, for now copies this text
     #           but does the astro version support a bkg_id parameter?
-    def plot_source_component(self, id, model=None, replot=False,
-                              overplot=False, clearwindow=True,
+    #
+    # There is currently no support for multiple identifiers as it is
+    # unclear how best to handle the coupling of id and model.
+    #
+    def plot_source_component(self,
+                              id,
+                              model=None,
+                              replot: bool = False,
+                              overplot: bool = False,
+                              clearwindow: bool = True,
                               **kwargs) -> None:
         """Plot a component of the source expression for a data set.
 
@@ -14577,13 +15324,17 @@ class Session(NoNewAttributesAfterInit):
 
         # Note: if replot=True then the value of model is ignored,
         #       which is probably surprising to users
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
+    # TODO: need to work out how to handle recalc for the get call to
+    # allow multiple ids, as well as how to send in multiple arguments
+    # across multiple datasets.
+    #
     def plot_source_components(self,
-                               id: Optional[IdType] = None,
-                               overplot=False,
-                               clearwindow=True,
+                               id: IdType | None = None,
+                               overplot: bool = False,
+                               clearwindow: bool = True,
                                **kwargs) -> None:
         """Plot all the components of a source.
 
@@ -14643,8 +15394,15 @@ class Session(NoNewAttributesAfterInit):
         self._plot(plots, overplot=overplot,
                    clearwindow=clearwindow, **kwargs)
 
-    def plot_model_component(self, id, model=None, replot=False,
-                             overplot=False, clearwindow=True,
+    # There is currently no support for multiple identifiers as it is
+    # unclear how best to handle the coupling of id and model.
+    #
+    def plot_model_component(self,
+                             id,
+                             model=None,
+                             replot: bool = False,
+                             overplot: bool = False,
+                             clearwindow: bool = True,
                              **kwargs) -> None:
         """Plot a component of the model for a data set.
 
@@ -14731,13 +15489,17 @@ class Session(NoNewAttributesAfterInit):
 
         # Note: if replot=True then the value of model is ignored,
         #       which is probably surprising to users
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
+    # TODO: need to work out how to handle recalc for the get call to
+    # allow multiple ids, as well as how to send in multiple arguments
+    # across multiple datasets.
+    #
     def plot_model_components(self,
-                              id: Optional[IdType] = None,
-                              overplot=False,
-                              clearwindow=True,
+                              id: IdType | None = None,
+                              overplot: bool = False,
+                              clearwindow: bool = True,
                               **kwargs) -> None:
         """Plot all the components of a model.
 
@@ -14799,9 +15561,10 @@ class Session(NoNewAttributesAfterInit):
 
     # DOC-NOTE: also in sherpa.astro.utils, but with extra lo/hi arguments
     def plot_source(self,
-                    id: Optional[IdType] = None,
-                    replot=False,
-                    overplot=False, clearwindow=True,
+                    id: IdType | IdTypes | None = None,
+                    replot: bool = False,
+                    overplot: bool = False,
+                    clearwindow: bool = True,
                     **kwargs) -> None:
         """Plot the source expression for a data set.
 
@@ -14809,9 +15572,14 @@ class Session(NoNewAttributesAfterInit):
         not include any instrument response (e.g. a convolution
         created by `set_psf`).
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set that provides the data. If not given then the
            default identifier is used, as returned by `get_default_id`.
         replot : bool, optional
@@ -14853,6 +15621,11 @@ class Session(NoNewAttributesAfterInit):
         >>> plot_source(1)
         >>> plot_source(2, overplot=True)
 
+        Overplot the source model for data set 2 in blue on data set 1
+        in green:
+
+        >>> plot_source([1, 2], color=["green", "blue"])
+
         Additional arguments can be given that are passed to the
         plot backend: the supported arguments match the keywords
         of the dictionary returned by `get_model_plot_prefs`. The
@@ -14865,34 +15638,39 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        # Add a warning here for plot_source, otherwise the error is
-        # about get_source_plot. Perhaps we should just use a single
-        # error message?
-        #
-        idval = self._fix_id(id)
-        mdl = self._models.get(idval, None)
-        if mdl is not None:
-            raise IdentifierErr(f"Convolved model\n'{mdl.name}'\n"
-                                f" is set for dataset {idval}. "
-                                "You should use plot_model instead.")
+        def get(id, recalc=False, copy=True):
+            # Check there is a model for this dataset.
+            mdl = self._models.get(id, None)
+            if mdl is not None:
+                raise IdentifierErr(f"Convolved model\n'{mdl.name}'\n"
+                                    f" is set for dataset {id}. "
+                                    "You should use plot_model instead.")
 
-        plotobj = self.get_source_plot(idval, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+            return self.get_source_plot(id, recalc=recalc, copy=copy)
+
+        plotobj = self._get_plot_objects(id, get, recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_fit(self,
-                 id: Optional[IdType] = None,
-                 replot=False, overplot=False,
-                 clearwindow=True,
+                 id: IdType | IdTypes | None = None,
+                 replot: bool = False,
+                 overplot: bool = False,
+                 clearwindow: bool = True,
                  **kwargs) -> None:
         """Plot the fit results (data, model) for a data set.
 
         This function creates a plot containing the data and the model
         (including any instrument response) for a data set.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
         replot : bool, optional
@@ -14945,6 +15723,11 @@ class Session(NoNewAttributesAfterInit):
         >>> plot_fit('jet')
         >>> plot_fit('core', overplot=True)
 
+        Overlap the two plots, using the same color but changing the
+        opacity of the "core" data set to 0.5:
+
+        >>> plot_fit(['jet', 'core'], color="black", alpha=[1, 0.5])
+
         Keyword arguments can be given to override the plot preferences;
         for example the following sets the y axis to a log scale, but
         only for this plot:
@@ -14966,26 +15749,35 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_fit_plot(id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_fit_plot,
+                                         recalc=not replot)
+        # We know plotobj.plots[0] exists
+        plotobj.title = plotobj.plots[0].dataplot.title
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_resid(self,
-                   id: Optional[IdType] = None,
-                   replot=False, overplot=False,
-                   clearwindow=True,
+                   id: IdType | IdTypes | None = None,
+                   replot: bool = False,
+                   overplot: bool = False,
+                   clearwindow: bool = True,
                    **kwargs) -> None:
         """Plot the residuals (data - model) for a data set.
 
         This function displays the residuals (data - model) for a data
         set.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         .. versionchanged:: 4.12.0
            The Y axis is now always drawn using a linear scale.
 
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
         replot : bool, optional
@@ -15051,23 +15843,30 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_resid_plot(id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_resid_plot,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_chisqr(self,
-                    id: Optional[IdType] = None,
-                    replot=False, overplot=False,
-                    clearwindow=True,
+                    id: IdType | IdTypes | None = None,
+                    replot: bool = False,
+                    overplot:bool = False,
+                    clearwindow: bool = True,
                     **kwargs) -> None:
         """Plot the chi-squared value for each point in a data set.
 
         This function displays the square of the residuals (data -
         model) divided by the error, for a data set.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
         replot : bool, optional
@@ -15115,26 +15914,33 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_chisqr_plot(id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_chisqr_plot,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_delchi(self,
-                    id: Optional[IdType] = None,
-                    replot=False, overplot=False,
-                    clearwindow=True,
+                    id: IdType | IdTypes | None = None,
+                    replot: bool = False,
+                    overplot: bool = False,
+                    clearwindow: bool = True,
                     **kwargs) -> None:
         """Plot the ratio of residuals to error for a data set.
 
         This function displays the residuals (data - model) divided by
         the error, for a data set.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         .. versionchanged:: 4.12.0
            The Y axis is now always drawn using a linear scale.
 
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int , str, sequence of int or str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
         replot : bool, optional
@@ -15196,25 +16002,32 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_delchi_plot(id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_delchi_plot,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_ratio(self,
-                   id: Optional[IdType] = None,
-                   replot=False, overplot=False,
-                   clearwindow=True,
+                   id: IdType | IdTypes | None = None,
+                   replot: bool = False,
+                   overplot: bool = False,
+                   clearwindow: bool = True,
                    **kwargs) -> None:
         """Plot the ratio of data to model for a data set.
 
         This function displays the ratio data / model for a data set.
+
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
 
         .. versionchanged:: 4.12.0
            The Y axis is now always drawn using a linear scale.
 
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
         replot : bool, optional
@@ -15275,23 +16088,30 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_ratio_plot(id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_ratio_plot,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_psf(self,
-                 id: Optional[IdType] = None,
-                 replot=False, overplot=False,
-                 clearwindow=True,
+                 id: IdType | IdTypes | None = None,
+                 replot: bool = False,
+                 overplot: bool = False,
+                 clearwindow: bool = True,
                  **kwargs) -> None:
         """Plot the 1D PSF model applied to a data set.
 
         The `plot_kernel` function shows the data used to convolve
         the model.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
         replot : bool, optional
@@ -15337,23 +16157,30 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_psf_plot(id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_psf_plot,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def plot_kernel(self,
-                    id: Optional[IdType] = None,
-                    replot=False, overplot=False,
-                    clearwindow=True,
+                    id: IdType | IdTypes | None = None,
+                    replot: bool = False,
+                    overplot: bool = False,
+                    clearwindow: bool = True,
                     **kwargs) -> None:
         """Plot the 1D kernel applied to a data set.
 
         The `plot_psf` function shows the full PSF, from which the
         kernel is derived.
 
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
+
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
         replot : bool, optional
@@ -15401,20 +16228,22 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_kernel_plot(id, recalc=not replot)
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        plotobj = self._get_plot_objects(id, self.get_kernel_plot,
+                                         recalc=not replot)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def _jointplot2(self, plot1, plot2,
-                    overplot=False, clearwindow=True,
+                    overplot: bool = False,
+                    clearwindow: bool = True,
                     **kwargs) -> None:
         """Create a joint plot, vertically aligned, fit data on the top.
 
         Parameters
         ----------
-        plot1 : sherpa.plot.Plot instance
+        plot1 : a MultiPlot instance
            The plot to appear in the top panel.
-        plot2 : sherpa.plot.Plot instance
+        plot2 : a MultiPlot instance
            The plot to appear in the bottom panel.
         overplot : bool, optional
            If ``True`` then add the data to an existing plot, otherwise
@@ -15425,14 +16254,18 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        self._jointplot.reset()
+        # Split up the kwargs so that they are per-plot.
+        #
+        kwstore = get_per_plot_kwargs(2, kwargs)
 
+        self._jointplot.reset()
         with sherpa.plot.backend:
 
             # Note: the user preferences are set to both plots
             #
             self._jointplot.plottop(plot1, overplot=overplot,
-                                    clearwindow=clearwindow, **kwargs)
+                                    clearwindow=clearwindow,
+                                    **kwstore[0])
 
             # The two plots are intended to have the same scaling
             # on the X axis (log or linear), and the approach is
@@ -15446,25 +16279,33 @@ class Session(NoNewAttributesAfterInit):
             #
             p2prefs = get_plot_prefs(plot2)
             oldval = p2prefs['xlog']
-            dprefs = get_plot_prefs(plot1.dataplot)
-            mprefs = get_plot_prefs(plot1.modelplot)
+
+            dprefs = get_plot_prefs(plot1.plots[0].dataplot)
+            mprefs = get_plot_prefs(plot1.plots[0].modelplot)
 
             if dprefs['xlog'] or mprefs['xlog']:
                 p2prefs['xlog'] = True
 
-            self._jointplot.plotbot(plot2, overplot=overplot, **kwargs)
+            self._jointplot.plotbot(plot2, overplot=overplot,
+                                    **kwstore[1])
 
             p2prefs['xlog'] = oldval
 
     def plot_fit_resid(self,
-                       id: Optional[IdType] = None,
-                       replot=False, overplot=False,
-                       clearwindow=True,
+                       id: IdType | IdTypes | None = None,
+                       replot: bool = False,
+                       overplot: bool = False,
+                       clearwindow: bool = True,
                        **kwargs) -> None:
         """Plot the fit results, and the residuals, for a data set.
 
         This creates two plots - the first from `plot_fit` and the
         second from `plot_resid` - for a data set.
+
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
 
         .. versionchanged:: 4.12.2
            The ``overplot`` option now works.
@@ -15475,7 +16316,7 @@ class Session(NoNewAttributesAfterInit):
 
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
         replot : bool, optional
@@ -15533,6 +16374,10 @@ class Session(NoNewAttributesAfterInit):
         >>> plot_fit_resid('jet')
         >>> plot_fit_resid('core', overplot=True)
 
+        Draw the fit and residuals for two datasets:
+
+        >>> plot_fit_resid(['jet', 'core'], color='black')
+
         Additional arguments can be given that are passed to the
         plot backend: the supported arguments match the keywords
         of the dictionary returned by `get_data_plot_prefs`. The
@@ -15542,23 +16387,35 @@ class Session(NoNewAttributesAfterInit):
 
         >>> plot_fit_resid(capsize=4, color='skyblue', xerrorbars=False)
 
+        Add a label for the components of both plots:
+
+        >>> plot_fit_resid(label=['fit', 'resid'], alpha=0.5)
+
         """
 
-        plot1obj = self.get_fit_plot(id, recalc=not replot)
-        plot2obj = self.get_resid_plot(id, recalc=not replot)
-        self._jointplot2(plot1obj, plot2obj,
-                         overplot=overplot, clearwindow=clearwindow,
-                         **kwargs)
+        recalc = not replot
+        plot1obj = self._get_plot_objects(id, self.get_fit_plot,
+                                          recalc=recalc)
+        plot2obj = self._get_plot_objects(id, self.get_resid_plot,
+                                          recalc=recalc)
+        self._jointplot2(plot1obj, plot2obj, overplot=overplot,
+                         clearwindow=clearwindow, **kwargs)
 
     def plot_fit_ratio(self,
-                       id: Optional[IdType] = None,
-                       replot=False, overplot=False,
-                       clearwindow=True,
+                       id: IdType | IdTypes | None = None,
+                       replot: bool = False,
+                       overplot: bool = False,
+                       clearwindow: bool = True,
                        **kwargs) -> None:
         """Plot the fit results, and the ratio of data to model, for a data set.
 
         This creates two plots - the first from `plot_fit` and the
         second from `plot_ratio` - for a data set.
+
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
 
         .. versionchanged:: 4.12.2
            The ``overplot`` option now works.
@@ -15567,7 +16424,7 @@ class Session(NoNewAttributesAfterInit):
 
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
         replot : bool, optional
@@ -15634,23 +16491,35 @@ class Session(NoNewAttributesAfterInit):
 
         >>> plot_fit_ratio(marker='s', linestyle='none')
 
+        Add a label for the components of both plots:
+
+        >>> plot_fit_ratio(label=['fit', 'resid'], alpha=0.5)
+
         """
 
-        plot1obj = self.get_fit_plot(id, recalc=not replot)
-        plot2obj = self.get_ratio_plot(id, recalc=not replot)
-        self._jointplot2(plot1obj, plot2obj,
-                         overplot=overplot, clearwindow=clearwindow,
-                         **kwargs)
+        recalc = not replot
+        plot1obj = self._get_plot_objects(id, self.get_fit_plot,
+                                          recalc=recalc)
+        plot2obj = self._get_plot_objects(id, self.get_ratio_plot,
+                                          recalc=recalc)
+        self._jointplot2(plot1obj, plot2obj, overplot=overplot,
+                         clearwindow=clearwindow, **kwargs)
 
     def plot_fit_delchi(self,
-                        id: Optional[IdType] = None,
-                        replot=False, overplot=False,
-                        clearwindow=True,
+                        id: IdType | IdTypes | None = None,
+                        replot: bool = False,
+                        overplot: bool = False,
+                        clearwindow: bool = True,
                         **kwargs) -> None:
         """Plot the fit results, and the residuals, for a data set.
 
         This creates two plots - the first from `plot_fit` and the
         second from `plot_delchi` - for a data set.
+
+        .. versionchanged:: 4.18.0
+           Multiple data sets can be displayed by using a list of
+           identifiers. Per-plot options can now be given by using a
+           list of values.
 
         .. versionchanged:: 4.12.2
            The ``overplot`` option now works.
@@ -15661,7 +16530,7 @@ class Session(NoNewAttributesAfterInit):
 
         Parameters
         ----------
-        id : int, str, or None, optional
+        id : int, str, sequence of int or str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
         replot : bool, optional
@@ -15727,20 +16596,33 @@ class Session(NoNewAttributesAfterInit):
 
         >>> plot_fit_delchi(ecolor='gray')
 
+        Add a label for the components of both plots:
+
+        >>> plot_fit_delchi(label=['fit', 'resid'], alpha=0.5)
+
         """
 
-        plot1obj = self.get_fit_plot(id, recalc=not replot)
-        plot2obj = self.get_delchi_plot(id, recalc=not replot)
-        self._jointplot2(plot1obj, plot2obj,
-                         overplot=overplot, clearwindow=clearwindow,
-                         **kwargs)
+        recalc = not replot
+        plot1obj = self._get_plot_objects(id, self.get_fit_plot,
+                                          recalc=recalc)
+        plot2obj = self._get_plot_objects(id, self.get_delchi_plot,
+                                          recalc=recalc)
+        self._jointplot2(plot1obj, plot2obj, overplot=overplot,
+                         clearwindow=clearwindow, **kwargs)
 
     #
     # Statistical plotting routines
     #
 
-    def plot_pdf(self, points, name="x", xlabel="x", bins=12, normed=True,
-                 replot=False, overplot=False, clearwindow=True,
+    def plot_pdf(self,
+                 points: ArrayType,
+                 name: str = "x",
+                 xlabel: str = "x",
+                 bins: int = 12,
+                 normed: bool = True,
+                 replot: bool = False,
+                 overplot: bool = False,
+                 clearwindow: bool = True,
                  **kwargs) -> None:
         """Plot the probability density function of an array of values.
 
@@ -15787,15 +16669,28 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_pdf_plot()
+        plotobj = self.get_pdf_plot(copy=False)
         if not replot:
             plotobj.prepare(points, bins, normed, xlabel, name)
 
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
-    def get_pdf_plot(self):
+    def get_pdf_plot(self,
+                     copy: bool = True
+                     ):
         """Return the data used to plot the last PDF.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
+
+        Parameters
+        ----------
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -15809,10 +16704,15 @@ class Session(NoNewAttributesAfterInit):
         plot_pdf : Plot the probability density function of an array.
 
         """
-        return self._pdfplot
+        return cpy(self._pdfplot, copy)
 
-    def plot_cdf(self, points, name="x", xlabel="x",
-                 replot=False, overplot=False, clearwindow=True,
+    def plot_cdf(self,
+                 points: ArrayType,
+                 name: str = "x",
+                 xlabel: str = "x",
+                 replot: bool = False,
+                 overplot: bool = False,
+                 clearwindow: bool = True,
                  **kwargs) -> None:
         """Plot the cumulative density function of an array of values.
 
@@ -15860,8 +16760,8 @@ class Session(NoNewAttributesAfterInit):
         if not replot:
             plotobj.prepare(points, xlabel, name)
 
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def get_cdf_plot(self):
         """Return the data used to plot the last CDF.
@@ -15881,8 +16781,13 @@ class Session(NoNewAttributesAfterInit):
         return self._cdfplot
 
     # DOC-TODO: what does xlabel do?
-    def plot_trace(self, points, name="x", xlabel="x",
-                   replot=False, overplot=False, clearwindow=True,
+    def plot_trace(self,
+                   points: ArrayType,
+                   name: str = "x",
+                   xlabel: str = "x",
+                   replot: bool = False,
+                   overplot: bool = False,
+                   clearwindow: bool = True,
                    **kwargs) -> None:
         """Create a trace plot of row number versus value.
 
@@ -15936,8 +16841,8 @@ class Session(NoNewAttributesAfterInit):
         if not replot:
             plotobj.prepare(points, xlabel, name)
 
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def get_trace_plot(self):
         """Return the data used to plot the last trace.
@@ -15956,8 +16861,15 @@ class Session(NoNewAttributesAfterInit):
         """
         return self._traceplot
 
-    def plot_scatter(self, x, y, name="(x,y)", xlabel="x", ylabel="y",
-                     replot=False, overplot=False, clearwindow=True,
+    def plot_scatter(self,
+                     x: ArrayType,
+                     y: ArrayType,
+                     name: str = "(x,y)",
+                     xlabel: str = "x",
+                     ylabel: str = "y",
+                     replot: bool = False,
+                     overplot: bool = False,
+                     clearwindow: bool = True,
                      **kwargs) -> None:
         """Create a scatter plot.
 
@@ -16009,8 +16921,8 @@ class Session(NoNewAttributesAfterInit):
         if not replot:
             plotobj.prepare(x, y, xlabel, ylabel, name)
 
-        self._plot(plotobj, overplot=overplot, clearwindow=clearwindow,
-                   **kwargs)
+        self._plot(plotobj, overplot=overplot,
+                   clearwindow=clearwindow, **kwargs)
 
     def get_scatter_plot(self):
         """Return the data used to plot the last scatter plot.
@@ -16055,8 +16967,8 @@ class Session(NoNewAttributesAfterInit):
     def contour(self,
                 *args,
                 # At present export_method does not support this
-                # rows: Optional[int] = None,
-                # cols: Optional[int] = None,
+                # rows: int | None = None,
+                # cols: int | None = None,
                 **kwargs) -> None:
         """Create a contour plot for an image data set.
 
@@ -16093,7 +17005,7 @@ class Session(NoNewAttributesAfterInit):
            The data set does not support the requested plot type.
 
         See Also
-        ---------
+        --------
         contour_data, contour_fit, contour_fit_resid, contour_kernel,
         contour_model, contour_psf, contour_ratio, contour_resid,
         contour_source, get_default_id, get_split_plot
@@ -16165,8 +17077,9 @@ class Session(NoNewAttributesAfterInit):
                          cols=cols, **kwargs)
 
     def contour_data(self,
-                     id: Optional[IdType] = None,
-                     replot=False, overcontour=False,
+                     id: IdType | None = None,
+                     replot: bool = False,
+                     overcontour: bool = False,
                      **kwargs) -> None:
         """Contour the values of an image data set.
 
@@ -16205,12 +17118,13 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_data_contour(id, recalc=not replot)
+        plotobj = self.get_data_contour(id, recalc=not replot, copy=False)
         self._contour(plotobj, overcontour=overcontour, **kwargs)
 
     def contour_model(self,
-                      id: Optional[IdType] = None,
-                      replot=False, overcontour=False,
+                      id: IdType | None = None,
+                      replot: bool = False,
+                      overcontour: bool = False,
                       **kwargs) -> None:
         """Create a contour plot of the model.
 
@@ -16255,12 +17169,13 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_model_contour(id, recalc=not replot)
+        plotobj = self.get_model_contour(id, recalc=not replot, copy=False)
         self._contour(plotobj, overcontour=overcontour, **kwargs)
 
     def contour_source(self,
-                       id: Optional[IdType] = None,
-                       replot=False, overcontour=False,
+                       id: IdType | None = None,
+                       replot: bool = False,
+                       overcontour: bool = False,
                        **kwargs) -> None:
         """Create a contour plot of the unconvolved spatial model.
 
@@ -16304,12 +17219,13 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_source_contour(id, recalc=not replot)
+        plotobj = self.get_source_contour(id, recalc=not replot, copy=False)
         self._contour(plotobj, overcontour=overcontour, **kwargs)
 
     def contour_fit(self,
-                    id: Optional[IdType] = None,
-                    replot=False, overcontour=False,
+                    id: IdType | None = None,
+                    replot: bool = False,
+                    overcontour: bool = False,
                     **kwargs) -> None:
         """Contour the fit to a data set.
 
@@ -16352,12 +17268,13 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_fit_contour(id, recalc=not replot)
+        plotobj = self.get_fit_contour(id, recalc=not replot, copy=False)
         self._contour(plotobj, overcontour=overcontour, **kwargs)
 
     def contour_resid(self,
-                      id: Optional[IdType] = None,
-                      replot=False, overcontour=False,
+                      id: IdType | None = None,
+                      replot: bool = False,
+                      overcontour: bool = False,
                       **kwargs) -> None:
         """Contour the residuals of the fit.
 
@@ -16399,12 +17316,13 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_resid_contour(id, recalc=not replot)
+        plotobj = self.get_resid_contour(id, recalc=not replot, copy=False)
         self._contour(plotobj, overcontour=overcontour, **kwargs)
 
     def contour_ratio(self,
-                      id: Optional[IdType] = None,
-                      replot=False, overcontour=False,
+                      id: IdType | None = None,
+                      replot: bool = False,
+                      overcontour: bool = False,
                       **kwargs) -> None:
         """Contour the ratio of data to model.
 
@@ -16446,12 +17364,13 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_ratio_contour(id, recalc=not replot)
+        plotobj = self.get_ratio_contour(id, recalc=not replot, copy=False)
         self._contour(plotobj, overcontour=overcontour, **kwargs)
 
     def contour_psf(self,
-                    id: Optional[IdType] = None,
-                    replot=False, overcontour=False,
+                    id: IdType | None = None,
+                    replot: bool = False,
+                    overcontour: bool = False,
                     **kwargs) -> None:
         """Contour the PSF applied to the model of an image data set.
 
@@ -16481,12 +17400,13 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_psf_contour(id, recalc=not replot)
+        plotobj = self.get_psf_contour(id, recalc=not replot, copy=False)
         self._contour(plotobj, overcontour=overcontour, **kwargs)
 
     def contour_kernel(self,
-                       id: Optional[IdType] = None,
-                       replot=False, overcontour=False,
+                       id: IdType | None = None,
+                       replot: bool = False,
+                       overcontour: bool = False,
                        **kwargs) -> None:
         """Contour the kernel applied to the model of an image data set.
 
@@ -16516,12 +17436,13 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_kernel_contour(id, recalc=not replot)
+        plotobj = self.get_kernel_contour(id, recalc=not replot, copy=False)
         self._contour(plotobj, overcontour=overcontour, **kwargs)
 
     def contour_fit_resid(self,
-                          id: Optional[IdType] = None,
-                          replot=False, overcontour=False,
+                          id: IdType | None = None,
+                          replot: bool = False,
+                          overcontour: bool = False,
                           **kwargs) -> None:
         """Contour the fit and the residuals to a data set.
 
@@ -16560,8 +17481,9 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plot1obj = self.get_fit_contour(id, recalc=not replot)
-        plot2obj = self.get_resid_contour(id, recalc=not replot)
+        recalc = not replot
+        plot1obj = self.get_fit_contour(id, recalc=recalc, copy=False)
+        plot2obj = self.get_resid_contour(id, recalc=recalc, copy=False)
 
         # This does not use _jointplot because the X axis is not
         # obviously shared between the two plots.
@@ -16570,8 +17492,12 @@ class Session(NoNewAttributesAfterInit):
         with sherpa.plot.backend:
 
             # Note: the user settings are applied to both contours
-            self._splitplot.addcontour(plot1obj, overcontour=overcontour, **kwargs)
-            self._splitplot.addcontour(plot2obj, overcontour=overcontour, **kwargs)
+            self._splitplot.addcontour(plot1obj,
+                                       overcontour=overcontour,
+                                       **kwargs)
+            self._splitplot.addcontour(plot2obj,
+                                       overcontour=overcontour,
+                                       **kwargs)
 
 
     ###########################################################################
@@ -16580,12 +17506,21 @@ class Session(NoNewAttributesAfterInit):
 
     # DOC-NOTE: I am not convinced that this code is working when recalc=True
     # DOC-NOTE: needs to support the fast option of int_proj
-    def get_int_proj(self, par=None,
-                     id: Optional[IdType] = None,
-                     otherids: Optional[Sequence[IdType]] = None,
-                     recalc=False,
-                     fast=True, min=None, max=None, nloop=20, delv=None, fac=1,
-                     log=False, numcores=None):
+    def get_int_proj(self,
+                     par: str | Parameter | None = None,
+                     id: IdType | None = None,
+                     otherids: IdTypes | None = None,
+                     recalc: bool = False,
+                     fast: bool = True,
+                     min: float | None = None,
+                     max: float | None = None,
+                     nloop: int = 20,
+                     delv: float | None = None,
+                     fac: float = 1,
+                     log: bool = False,
+                     numcores: int | None = None,
+                     copy: bool = True
+                     ):
         """Return the interval-projection object.
 
         This returns (and optionally calculates) the data used to
@@ -16593,6 +17528,10 @@ class Session(NoNewAttributesAfterInit):
         parameter is `False` (the default value) then all other parameters
         are ignored and the results of the last `int_proj` call are
         returned.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         .. versionchanged:: 4.16.1
            The log parameter can now be set to `True`.
@@ -16641,6 +17580,10 @@ class Session(NoNewAttributesAfterInit):
         numcores : optional
            The number of CPU cores to use. The default is to use all
            the cores on the machine.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -16694,16 +17637,24 @@ class Session(NoNewAttributesAfterInit):
                             fac=fac, log=log, numcores=numcores)
             plotobj.calc(fit, par, self._methods)
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     # DOC-NOTE: Check that this works (since get_int_proj may not) when
     # recalc=True
-    def get_int_unc(self, par=None,
-                    id: Optional[IdType] = None,
-                    otherids: Optional[Sequence[IdType]] = None,
-                    recalc=False,
-                    min=None, max=None, nloop=20, delv=None, fac=1, log=False,
-                    numcores=None):
+    def get_int_unc(self,
+                    par: str | Parameter | None = None,
+                    id: IdType | None = None,
+                    otherids: IdTypes | None = None,
+                    recalc: bool = False,
+                    min: float | None = None,
+                    max: float | None = None,
+                    nloop: int = 20,
+                    delv: float | None = None,
+                    fac: float = 1,
+                    log: bool = False,
+                    numcores: int | None = None,
+                    copy: bool = True
+                    ):
         """Return the interval-uncertainty object.
 
         This returns (and optionally calculates) the data used to
@@ -16711,6 +17662,10 @@ class Session(NoNewAttributesAfterInit):
         parameter is `False` (the default value) then all other parameters
         are ignored and the results of the last `int_unc` call are
         returned.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         .. versionchanged:: 4.16.1
            The log parameter can now be set to `True`.
@@ -16755,6 +17710,10 @@ class Session(NoNewAttributesAfterInit):
         numcores : optional
            The number of CPU cores to use. The default is to use all
            the cores on the machine.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -16809,14 +17768,26 @@ class Session(NoNewAttributesAfterInit):
                             numcores=numcores)
             plotobj.calc(fit, par)
 
-        return plotobj
+        return cpy(plotobj, copy)
 
-    def get_reg_proj(self, par0=None, par1=None,
-                     id: Optional[IdType] = None,
-                     otherids: Optional[Sequence[IdType]] = None,
-                     recalc=False, fast=True, min=None, max=None,
-                     nloop=(10, 10), delv=None, fac=4, log=(False, False),
-                     sigma=(1, 2, 3), levels=None, numcores=None):
+    def get_reg_proj(self,
+                     par0: str | Parameter | None = None,
+                     par1: str | Parameter | None = None,
+                     id: IdType | None = None,
+                     otherids: IdTypes | None = None,
+                     recalc: bool = False,
+                     fast: bool = True,
+                     min=None,
+                     max=None,
+                     nloop=(10, 10),
+                     delv=None,
+                     fac: float = 4,
+                     log=(False, False),
+                     sigma=(1, 2, 3),
+                     levels=None,
+                     numcores: int | None = None,
+                     copy: bool = True
+                     ):
         """Return the region-projection object.
 
         This returns (and optionally calculates) the data used to
@@ -16824,6 +17795,10 @@ class Session(NoNewAttributesAfterInit):
         parameter is `False` (the default value) then all other parameters
         are ignored and the results of the last `reg_proj` call are
         returned.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         .. versionchanged:: 4.16.1
            The log parameter can now be set to `True` for one or both
@@ -16881,6 +17856,10 @@ class Session(NoNewAttributesAfterInit):
         numcores : optional
            The number of CPU cores to use. The default is to use all
            the cores on the machine.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -16941,14 +17920,25 @@ class Session(NoNewAttributesAfterInit):
                             numcores=numcores)
             plotobj.calc(fit, par0, par1, self._methods)
 
-        return plotobj
+        return cpy(plotobj, copy)
 
-    def get_reg_unc(self, par0=None, par1=None,
-                    id: Optional[IdType] = None,
-                    otherids: Optional[Sequence[IdType]] = None,
-                    recalc=False, min=None, max=None, nloop=(10, 10),
-                    delv=None, fac=4, log=(False, False), sigma=(1, 2, 3),
-                    levels=None, numcores=None):
+    def get_reg_unc(self,
+                    par0: str | Parameter | None = None,
+                    par1: str | Parameter | None = None,
+                    id: IdType | None = None,
+                    otherids: IdTypes | None = None,
+                    recalc: bool = False,
+                    min=None,
+                    max=None,
+                    nloop=(10, 10),
+                    delv=None,
+                    fac: float = 4,
+                    log=(False, False),
+                    sigma=(1, 2, 3),
+                    levels=None,
+                    numcores: int | None = None,
+                    copy: bool = True
+                    ):
         """Return the region-uncertainty object.
 
         This returns (and optionally calculates) the data used to
@@ -16956,6 +17946,10 @@ class Session(NoNewAttributesAfterInit):
         parameter is `False` (the default value) then all other parameters
         are ignored and the results of the last `reg_unc` call are
         returned.
+
+        .. versionchanged:: 4.19.0
+           The plot object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         .. versionchanged:: 4.16.1
            The log parameter can now be set to `True` for one or both
@@ -17013,6 +18007,10 @@ class Session(NoNewAttributesAfterInit):
         numcores : optional
            The number of CPU cores to use. The default is to use all
            the cores on the machine.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -17074,17 +18072,25 @@ class Session(NoNewAttributesAfterInit):
                             numcores=numcores)
             plotobj.calc(fit, par0, par1)
 
-        return plotobj
+        return cpy(plotobj, copy)
 
     # DOC-NOTE: I am not convinced I have fac described correctly
     # DOC-NOTE: same synopsis as int_unc
-    def int_proj(self, par,
-                 id: Optional[IdType] = None,
-                 otherids: Optional[Sequence[IdType]] = None,
-                 replot=False, fast=True,
-                 min=None, max=None, nloop=20, delv=None, fac=1, log=False,
-                 numcores=None,
-                 overplot=False) -> None:
+    def int_proj(self,
+                 par: str | Parameter,
+                 id: IdType | None = None,
+                 otherids: IdTypes | None = None,
+                 replot: bool = False,
+                 fast: bool = True,
+                 min: float | None = None,
+                 max: float | None = None,
+                 nloop: int = 20,
+                 delv: float | None = None,
+                 fac: float = 1,
+                 log: bool = False,
+                 numcores: int | None = None,
+                 overplot: bool = False
+                 ) -> None:
         """Calculate and plot the fit statistic versus fit parameter value.
 
         Create a confidence plot of the fit statistic as a function of
@@ -17199,18 +18205,26 @@ class Session(NoNewAttributesAfterInit):
         plotobj = self.get_int_proj(par=par, id=id, otherids=otherids,
                                     recalc=not replot, fast=fast,
                                     min=min, max=max, nloop=nloop,
-                                    delv=delv, fac=fac, log=log, numcores=numcores)
+                                    delv=delv, fac=fac, log=log,
+                                    numcores=numcores)
         self._plot(plotobj, overplot=overplot)
 
     # DOC-NOTE: I am not convinced I have fac described correctly
     # DOC-NOTE: same synopsis as int_proj
-    def int_unc(self, par,
-                id: Optional[IdType] = None,
-                otherids: Optional[Sequence[IdType]] = None,
-                replot=False, min=None,
-                max=None, nloop=20, delv=None, fac=1, log=False,
-                numcores=None,
-                overplot=False) -> None:
+    def int_unc(self,
+                par: str | Parameter,
+                id: IdType | None = None,
+                otherids: IdTypes | None = None,
+                replot: bool = False,
+                min: float | None = None,
+                max: float | None = None,
+                nloop: int = 20,
+                delv: float | None = None,
+                fac: float = 1,
+                log: bool = False,
+                numcores: int | None = None,
+                overplot: bool = False
+                ) -> None:
         """Calculate and plot the fit statistic versus fit parameter value.
 
         Create a confidence plot of the fit statistic as a function of
@@ -17320,21 +18334,32 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
+        recalc = not replot
         plotobj = self.get_int_unc(par=par, id=id, otherids=otherids,
-                                   recalc=not replot, min=min, max=max,
+                                   recalc=recalc, min=min, max=max,
                                    nloop=nloop, delv=delv, fac=fac,
                                    log=log, numcores=numcores)
         self._plot(plotobj, overplot=overplot)
 
     # DOC-TODO: how is sigma converted into delta_stat
-    def reg_proj(self, par0, par1,
-                 id: Optional[IdType] = None,
-                 otherids: Optional[Sequence[IdType]] = None,
-                 replot=False,
-                 fast=True, min=None, max=None, nloop=(10, 10), delv=None,
-                 fac=4, log=(False, False), sigma=(1, 2, 3), levels=None,
-                 numcores=None,
-                 overplot=False) -> None:
+    def reg_proj(self,
+                 par0: str | Parameter,
+                 par1: str | Parameter,
+                 id: IdType | None = None,
+                 otherids: IdTypes | None = None,
+                 replot: bool = False,
+                 fast: bool = True,
+                 min=None,
+                 max=None,
+                 nloop=(10, 10),
+                 delv=None,
+                 fac: float = 4,
+                 log=(False, False),
+                 sigma=(1, 2, 3),
+                 levels=None,
+                 numcores: int | None = None,
+                 overplot: bool = False
+                 ) -> None:
         """Plot the statistic value as two parameters are varied.
 
         Create a confidence plot of the fit statistic as a function of
@@ -17454,23 +18479,33 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_reg_proj(par0, par1, id=id, otherids=otherids,
-                                    recalc=not replot, fast=fast,
-                                    min=min, max=max, nloop=nloop,
-                                    delv=delv, fac=fac, log=log,
-                                    sigma=sigma, levels=levels,
-                                    numcores=numcores)
+        recalc = not replot
+        plotobj = self.get_reg_proj(par0, par1, id=id,
+                                    otherids=otherids, recalc=recalc,
+                                    fast=fast, min=min, max=max,
+                                    nloop=nloop, delv=delv, fac=fac,
+                                    log=log, sigma=sigma,
+                                    levels=levels, numcores=numcores)
         self._contour(plotobj, overcontour=overplot)
 
     # DOC-TODO: how is sigma converted into delta_stat
-    def reg_unc(self, par0, par1,
-                id: Optional[IdType] = None,
-                otherids: Optional[Sequence[IdType]] = None,
-                replot=False,
-                min=None, max=None, nloop=(10, 10), delv=None, fac=4,
-                log=(False, False), sigma=(1, 2, 3), levels=None,
-                numcores=None,
-                overplot=False) -> None:
+    def reg_unc(self,
+                par0: str | Parameter,
+                par1: str | Parameter,
+                id: IdType | None = None,
+                otherids: IdTypes | None = None,
+                replot: bool = False,
+                min=None,
+                max=None,
+                nloop=(10, 10),
+                delv=None,
+                fac: float = 4,
+                log=(False, False),
+                sigma=(1, 2, 3),
+                levels=None,
+                numcores: int | None = None,
+                overplot: bool = False
+                ) -> None:
         """Plot the statistic value as two parameters are varied.
 
         Create a confidence plot of the fit statistic as a function of
@@ -17593,18 +18628,14 @@ class Session(NoNewAttributesAfterInit):
 
         """
 
-        plotobj = self.get_reg_unc(par0, par1, id=id, otherids=otherids,
-                                   recalc=not replot, min=min, max=max, nloop=nloop,
+        recalc = not replot
+        plotobj = self.get_reg_unc(par0, par1, id=id,
+                                   otherids=otherids, recalc=recalc,
+                                   min=min, max=max, nloop=nloop,
                                    delv=delv, fac=fac, log=log,
                                    sigma=sigma, levels=levels,
                                    numcores=numcores)
         self._contour(plotobj, overcontour=overplot)
-
-    # Aliases
-    # interval_projection = int_proj
-    # interval_uncertainty = int_unc
-    # region_projection = reg_proj
-    # region_uncertainty = reg_unc
 
     ###########################################################################
     # Basic imaging
@@ -17615,14 +18646,24 @@ class Session(NoNewAttributesAfterInit):
     #
 
     def get_data_image(self,
-                       id: Optional[IdType] = None):
+                       id: IdType | None = None,
+                       copy: bool = True
+                       ) -> sherpa.image.DataImage:
         """Return the data used by image_data.
+
+        .. versionchanged:: 4.19.0
+           The image object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
         id : int, str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -17656,21 +18697,31 @@ class Session(NoNewAttributesAfterInit):
         imageobj = self._image_types['data']
         data = self.get_data(id)
         imageobj.prepare_image(data)
-        return imageobj
+        return cpy(imageobj, copy)
 
     def get_model_image(self,
-                        id: Optional[IdType] = None):
+                        id: IdType | None = None,
+                        copy: bool = True
+                        ) -> sherpa.image.ModelImage:
         """Return the data used by image_model.
 
         Evaluate the source expression for the image pixels -
         including any PSF convolution defined by `set_psf` - and
         return the results.
 
+        .. versionchanged:: 4.19.0
+           The image object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
+
         Parameters
         ----------
         id : int, str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -17706,23 +18757,32 @@ class Session(NoNewAttributesAfterInit):
         data = self.get_data(id)
         model = self.get_model(id)
         imageobj.prepare_image(data, model)
-        return imageobj
-
+        return cpy(imageobj, copy)
 
     # DOC-TODO: it looks like get_source_image doesn't raise DataErr with
     # a non-2D data set
     def get_source_image(self,
-                         id: Optional[IdType] = None):
+                         id: IdType | None = None,
+                         copy: bool = True
+                         ) -> sherpa.image.SourceImage:
         """Return the data used by image_source.
 
         Evaluate the source expression for the image pixels - without
         any PSF convolution - and return the results.
+
+        .. versionchanged:: 4.19.0
+           The image object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
         id : int, str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -17756,10 +18816,18 @@ class Session(NoNewAttributesAfterInit):
         data = self.get_data(id)
         source = self.get_source(id)
         imageobj.prepare_image(data, source)
-        return imageobj
+        return cpy(imageobj, copy)
 
-    def get_model_component_image(self, id, model=None):
+    def get_model_component_image(self,
+                                  id,
+                                  model=None,
+                                  copy: bool = True
+                                  ) -> sherpa.image.ComponentModelImage:
         """Return the data used by image_model_component.
+
+        .. versionchanged:: 4.19.0
+           The image object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -17768,6 +18836,10 @@ class Session(NoNewAttributesAfterInit):
            used, as returned by `get_default_id`.
         model : str or sherpa.models.model.Model instance
            The component to display (the name, if a string).
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -17821,10 +18893,18 @@ class Session(NoNewAttributesAfterInit):
         imageobj = self._image_types['model_component']
         data = self.get_data(id)
         imageobj.prepare_image(data, model)
-        return imageobj
+        return cpy(imageobj, copy)
 
-    def get_source_component_image(self, id, model=None):
+    def get_source_component_image(self,
+                                   id,
+                                   model=None,
+                                   copy: bool = True
+                                   ) -> sherpa.image.ComponentSourceImage:
         """Return the data used by image_source_component.
+
+        .. versionchanged:: 4.19.0
+           The image object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
@@ -17833,6 +18913,10 @@ class Session(NoNewAttributesAfterInit):
            used, as returned by `get_default_id`.
         model : str or sherpa.models.model.Model instance
            The component to display (the name, if a string).
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -17881,17 +18965,27 @@ class Session(NoNewAttributesAfterInit):
         imageobj = self._image_types['source_component']
         data = self.get_data(id)
         imageobj.prepare_image(data, model)
-        return imageobj
+        return cpy(imageobj, copy)
 
     def get_ratio_image(self,
-                        id: Optional[IdType] = None):
+                        id: IdType | None = None,
+                        copy: bool = True
+                        ) -> sherpa.image.RatioImage:
         """Return the data used by image_ratio.
+
+        .. versionchanged:: 4.19.0
+           The image object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
         id : int, str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -17925,17 +19019,27 @@ class Session(NoNewAttributesAfterInit):
         data = self.get_data(id)
         model = self.get_model(id)
         imageobj.prepare_image(data, model)
-        return imageobj
+        return cpy(imageobj, copy)
 
     def get_resid_image(self,
-                        id: Optional[IdType] = None):
+                        id: IdType | None = None,
+                        copy: bool = True
+                        ) -> sherpa.image.ResidImage:
         """Return the data used by image_resid.
+
+        .. versionchanged:: 4.19.0
+           The image object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
         id : int, str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -17969,17 +19073,27 @@ class Session(NoNewAttributesAfterInit):
         data = self.get_data(id)
         model = self.get_model(id)
         imageobj.prepare_image(data, model)
-        return imageobj
+        return cpy(imageobj, copy)
 
     def get_psf_image(self,
-                      id: Optional[IdType] = None):
+                      id: IdType | None = None,
+                      copy: bool = True
+                      ) -> sherpa.image.PSFImage:
         """Return the data used by image_psf.
+
+        .. versionchanged:: 4.19.0
+           The image object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
         id : int, str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -18010,17 +19124,27 @@ class Session(NoNewAttributesAfterInit):
         psf = self.get_psf(id)
         data = self.get_data(id)
         imageobj.prepare_image(psf, data)
-        return imageobj
+        return cpy(imageobj, copy)
 
     def get_kernel_image(self,
-                         id: Optional[IdType] = None):
+                         id: IdType | None = None,
+                         copy: bool = True
+                         ) -> sherpa.image.PSFKernelImage:
         """Return the data used by image_kernel.
+
+        .. versionchanged:: 4.19.0
+           The image object is now copied by default. To get the previous
+           behaviour set the ``copy`` attribute to ``False``.
 
         Parameters
         ----------
         id : int, str, or None, optional
            The data set. If not given then the default identifier is
            used, as returned by `get_default_id`.
+        copy : bool, optional
+           Is the plot object copied before being returned? If so then
+           the plot attributes will not be changed by multiple calls
+           to this routine.
 
         Returns
         -------
@@ -18051,16 +19175,16 @@ class Session(NoNewAttributesAfterInit):
         psf = self.get_psf(id)
         data = self.get_data(id)
         imageobj.prepare_image(psf, data)
-        return imageobj
+        return cpy(imageobj, copy)
 
     #
     # Images
     #
 
     def image_data(self,
-                   id: Optional[IdType] = None,
-                   newframe=False,
-                   tile=False) -> None:
+                   id: IdType | None = None,
+                   newframe: bool = False,
+                   tile: bool = False) -> None:
         """Display a data set in the image viewer.
 
         The image viewer is automatically started if it is not
@@ -18115,13 +19239,13 @@ class Session(NoNewAttributesAfterInit):
         >>> image_data('i2', newframe=True, tile=True)
 
         """
-        imageobj = self.get_data_image(id)
+        imageobj = self.get_data_image(id, copy=False)
         imageobj.image(newframe=newframe, tile=tile)
 
     def image_model(self,
-                    id: Optional[IdType] = None,
-                    newframe=False,
-                    tile=False) -> None:
+                    id: IdType | None = None,
+                    newframe: bool = False,
+                    tile: bool = False) -> None:
         """Display the model for a data set in the image viewer.
 
         This function evaluates and displays the model expression for
@@ -18185,11 +19309,12 @@ class Session(NoNewAttributesAfterInit):
         >>> image_model('i2', newframe=True, tile=True)
 
         """
-        imageobj = self.get_model_image(id)
+        imageobj = self.get_model_image(id, copy=False)
         imageobj.image(newframe=newframe, tile=tile)
 
-    def image_source_component(self, id, model=None, newframe=False,
-                               tile=False) -> None:
+    def image_source_component(self, id, model=None,
+                               newframe: bool = False,
+                               tile: bool = False) -> None:
         """Display a component of the source expression in the image viewer.
 
         This function evaluates and displays a component of the model
@@ -18258,11 +19383,12 @@ class Session(NoNewAttributesAfterInit):
         ...                        tile=True)
 
         """
-        imageobj = self.get_source_component_image(id, model)
+        imageobj = self.get_source_component_image(id, model, copy=False)
         imageobj.image(newframe=newframe, tile=tile)
 
-    def image_model_component(self, id, model=None, newframe=False,
-                              tile=False) -> None:
+    def image_model_component(self, id, model=None,
+                              newframe: bool = False,
+                              tile: bool = False) -> None:
         """Display a component of the model in the image viewer.
 
         This function evaluates and displays a component of the model
@@ -18332,13 +19458,13 @@ class Session(NoNewAttributesAfterInit):
         ...                       tile=True)
 
         """
-        imageobj = self.get_model_component_image(id, model)
+        imageobj = self.get_model_component_image(id, model, copy=False)
         imageobj.image(newframe=newframe, tile=tile)
 
     def image_source(self,
-                     id: Optional[IdType] = None,
-                     newframe=False,
-                     tile=False) -> None:
+                     id: IdType | None = None,
+                     newframe: bool = False,
+                     tile: bool = False) -> None:
         """Display the source expression for a data set in the image viewer.
 
         This function evaluates and displays the model expression for
@@ -18401,14 +19527,15 @@ class Session(NoNewAttributesAfterInit):
         >>> image_source('i2', newframe=True, tile=True)
 
         """
-        imageobj = self.get_source_image(id)
+        imageobj = self.get_source_image(id, copy=False)
         imageobj.image(newframe=newframe, tile=tile)
 
     # DOC-TODO: does newframe make sense here?
     def image_fit(self,
-                  id: Optional[IdType] = None,
-                  newframe=True, tile=True,
-                  deleteframes=True) -> None:
+                  id: IdType | None = None,
+                  newframe: bool = True,
+                  tile: bool = True,
+                  deleteframes: bool = True) -> None:
         """Display the data, model, and residuals for a data set in the image viewer.
 
         This function displays the data, model (including any
@@ -18467,9 +19594,9 @@ class Session(NoNewAttributesAfterInit):
         >>> image_xpaset('frame 2')
 
         """
-        data = self.get_data_image(id)
-        model = self.get_model_image(id)
-        resid = self.get_resid_image(id)
+        data = self.get_data_image(id, copy=False)
+        model = self.get_model_image(id, copy=False)
+        resid = self.get_resid_image(id, copy=False)
         deleteframes = sherpa.utils.bool_cast(deleteframes)
         if deleteframes is True:
             sherpa.image.Image.open()
@@ -18479,9 +19606,9 @@ class Session(NoNewAttributesAfterInit):
         resid.image(None, newframe, tile)
 
     def image_resid(self,
-                    id: Optional[IdType] = None,
-                    newframe=False,
-                    tile=False) -> None:
+                    id: IdType | None = None,
+                    newframe: bool = False,
+                    tile: bool = False) -> None:
         """Display the residuals (data - model) for a data set in the image viewer.
 
         This function displays the residuals (data - model) for a data
@@ -18545,13 +19672,13 @@ class Session(NoNewAttributesAfterInit):
         >>> image_resid('i2', newframe=True, tile=True)
 
         """
-        imageobj = self.get_resid_image(id)
+        imageobj = self.get_resid_image(id, copy=False)
         imageobj.image(newframe=newframe, tile=tile)
 
     def image_ratio(self,
-                    id: Optional[IdType] = None,
-                    newframe=False,
-                    tile=False) -> None:
+                    id: IdType | None = None,
+                    newframe: bool = False,
+                    tile: bool = False) -> None:
         """Display the ratio (data/model) for a data set in the image viewer.
 
         This function displays the ratio data/model for a data
@@ -18602,14 +19729,14 @@ class Session(NoNewAttributesAfterInit):
         >>> image_ratio()
 
         """
-        imageobj = self.get_ratio_image(id)
+        imageobj = self.get_ratio_image(id, copy=False)
         imageobj.image(newframe=newframe, tile=tile)
 
     # DOC-TODO: what gets displayed when there is no PSF?
     def image_psf(self,
-                  id: Optional[IdType] = None,
-                  newframe=False,
-                  tile=False) -> None:
+                  id: IdType | None = None,
+                  newframe: bool = False,
+                  tile: bool = False) -> None:
         """Display the 2D PSF model for a data set in the image viewer.
 
         The image viewer is automatically started if it is not
@@ -18656,16 +19783,16 @@ class Session(NoNewAttributesAfterInit):
         >>> image_psf(2)
 
         """
-        imageobj = self.get_psf_image(id)
+        imageobj = self.get_psf_image(id, copy=False)
         imageobj.image(newframe=newframe, tile=tile)
 
     # DOC-TODO: what gets displayed when there is no PSF?
     # DOC-TODO: where to point to for PSF/kernel discussion/description
     # (as it appears in a number of places)?
     def image_kernel(self,
-                     id: Optional[IdType] = None,
-                     newframe=False,
-                     tile=False) -> None:
+                     id: IdType | None = None,
+                     newframe: bool = False,
+                     tile: bool = False) -> None:
         """Display the 2D kernel for a data set in the image viewer.
 
         The image viewer is automatically started if it is not
@@ -18712,7 +19839,7 @@ class Session(NoNewAttributesAfterInit):
         >>> image_kernel(2)
 
         """
-        imageobj = self.get_kernel_image(id)
+        imageobj = self.get_kernel_image(id, copy=False)
         imageobj.image(newframe=newframe, tile=tile)
 
     # Manage these functions (open, close, delete frames, regions, XPA)
@@ -18798,7 +19925,7 @@ class Session(NoNewAttributesAfterInit):
         sherpa.image.Image.close()
 
     # DOC-TODO: what is the "default" coordinate system
-    def image_getregion(self, coord=''):
+    def image_getregion(self, coord: str = '') -> str:
         """Return the region defined in the image viewer.
 
         The regions defined in the current frame are returned.
@@ -18837,7 +19964,7 @@ class Session(NoNewAttributesAfterInit):
         return sherpa.image.Image.get_region(coord)
 
     # DOC-TODO: what is the "default" coordinate system
-    def image_setregion(self, reg, coord=''):
+    def image_setregion(self, reg: str, coord: str = '') -> None:
         """Set the region to display in the image viewer.
 
         Parameters
@@ -18880,7 +20007,7 @@ class Session(NoNewAttributesAfterInit):
 
     # DOC-TODO: check the ds9 link when it is working
     # DOC-TODO: is there a link of ds9 commands we can link to?
-    def image_xpaget(self, arg):
+    def image_xpaget(self, arg: str) -> str:
         """Return the result of an XPA call to the image viewer.
 
         Send a query to the image viewer.
@@ -18911,8 +20038,10 @@ class Session(NoNewAttributesAfterInit):
 
         Notes
         -----
-        The XPA access point of the ds9 image viewer lets commands and
-        queries to be sent to the viewer.
+
+        The `XPA access point <https://ds9.si.edu/doc/ref/xpa.html>`_
+        of the ds9 image viewer lets commands and queries to be sent
+        to the viewer.
 
         Examples
         --------
@@ -18927,7 +20056,10 @@ class Session(NoNewAttributesAfterInit):
 
     # DOC-TODO: check the ds9 link when it is working
     # DOC-TODO: is there a link of ds9 commands we can link to?
-    def image_xpaset(self, arg, data=None):
+    def image_xpaset(self,
+                     arg: str,
+                     data: str | bytes | None = None
+                     ) -> None:
         """Return the result of an XPA call to the image viewer.
 
         Send a command to the image viewer.
@@ -18956,9 +20088,10 @@ class Session(NoNewAttributesAfterInit):
 
         Notes
         -----
-        The XPA access point of the ds9 image viewer lets commands and
-        queries to be sent to the viewer.
 
+        The `XPA access point <https://ds9.si.edu/doc/ref/xpa.html>`_
+        of the ds9 image viewer lets commands and queries to be sent
+        to the viewer.
 
         Examples
         --------
@@ -18980,4 +20113,4 @@ class Session(NoNewAttributesAfterInit):
         >>> image_xpaset('saveimage png /tmp/img.png')
 
         """
-        return sherpa.image.Image.xpaset(arg, data)
+        sherpa.image.Image.xpaset(arg, data)

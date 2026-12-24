@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2020 - 2024
+#  Copyright (C) 2020 - 2025
 #  Smithsonian Astrophysical Observatory
 #
 #
@@ -38,7 +38,7 @@ import pytest
 
 from sherpa.astro.data import DataPHA
 from sherpa.astro import io
-from sherpa.utils.err import DataErr, IOErr
+from sherpa.utils.err import DataErr
 from sherpa.utils.logging import SherpaVerbosity
 from sherpa.utils.testing import requires_data, requires_fits
 
@@ -98,8 +98,6 @@ def test_pha_write_basic(make_data_path, tmp_path):
 
         assert obj.staterror is None
         assert obj.syserror is None
-        assert obj.bin_lo is None
-        assert obj.bin_hi is None
 
         assert obj.exposure == pytest.approx(38564.608926889)
         assert np.log10(obj.backscal) == pytest.approx(-5.597491618115439)
@@ -236,8 +234,6 @@ def test_pha_write_basic_errors(make_data_path, tmp_path):
         assert np.argmax(obj.staterror) == 51
 
         assert obj.syserror is None
-        assert obj.bin_lo is None
-        assert obj.bin_hi is None
 
         assert obj.exposure == pytest.approx(38564.608926889)
         assert np.log10(obj.backscal) == pytest.approx(-5.597491618115439)
@@ -393,8 +389,6 @@ def test_pha_write_xmm_grating(make_data_path, tmp_path):
         assert np.argmax(obj.staterror) == 1498
 
         assert obj.syserror is None
-        assert obj.bin_lo is None
-        assert obj.bin_hi is None
 
         assert obj.exposure == pytest.approx(28965.6406250)
         assert obj.backscal == pytest.approx(1.0)
@@ -598,7 +592,7 @@ def test_write_pha_fits_basic_roundtrip(tmp_path):
     assert isinstance(inpha, DataPHA)
     assert inpha.channel == pytest.approx(chans)
     assert inpha.counts == pytest.approx(counts)
-    for field in ["staterror", "syserror", "bin_lo", "bin_hi",
+    for field in ["staterror", "syserror",
                   "grouping", "quality"]:
         assert getattr(inpha, field) is None
 
@@ -845,7 +839,7 @@ def test_write_pha_fits_with_extras_roundtrip(tmp_path, caplog):
     assert inpha.exposure == pytest.approx(etime)
     assert inpha.backscal == pytest.approx(bscal)
     assert inpha.areascal == pytest.approx(ascal)
-    for field in ["staterror", "syserror", "bin_lo", "bin_hi"]:
+    for field in ["staterror", "syserror"]:
         assert getattr(inpha, field) is None
 
     assert inpha.grouped
@@ -984,7 +978,7 @@ def test_chandra_phaII_roundtrip(make_data_path, tmp_path):
         if roundtrip:
             assert hdr["SYS_ERR"] == 0
         else:
-            assert not "SYS_ERR" in hdr
+            assert "SYS_ERR" not in hdr
 
         assert hdr["QUALITY"] == 0
         assert hdr["GROUPING"] == 0
@@ -1208,8 +1202,6 @@ def test_csc_pha_roundtrip(make_data_path, tmp_path):
 
         assert obj.staterror is None
         assert obj.syserror is None
-        assert obj.bin_lo is None
-        assert obj.bin_hi is None
 
         assert obj.exposure == pytest.approx(37664.157219191)
         assert np.log10(obj.backscal) == pytest.approx(lbscal)
@@ -1504,7 +1496,7 @@ def test_write_pha_with_bad_quality(tmp_path):
     counts = chans * 2
     group = [1, -1, -1, 1, -1, 1, 1, 1, -1]
     quality = [0, 5, 0, 0, 0, 0, 0, 2, 2]
-    qfilt = [True, False] + [True] * 5 + [False] * 2
+    qfilt = np.asarray([True, False] + [True] * 5 + [False] * 2)
 
     pha0 = DataPHA("qual", chans, counts, grouping=group,
                    quality=quality)
